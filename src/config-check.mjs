@@ -91,6 +91,9 @@ export async function checkConfig(configPath, visited = new Set()) {
   visited.add(resolved);
 
   if (config.role === 'source') {
+    if (config.routeBackend !== undefined && !['deskflow', 'rust'].includes(config.routeBackend)) {
+      throw Error('Source routeBackend must be deskflow or rust');
+    }
     for (const key of ['macName', 'target', 'nativeIPC', 'routeSocket', 'peerPort', 'peerCertificate', 'peerToken']) {
       if (!config[key]) throw Error(`Source configuration missing required field: ${key}`);
     }

@@ -34,8 +34,18 @@ cargo build --locked --manifest-path rust/Cargo.toml --bin edgebridge-stage
 EDGEBRIDGE_TEST_RUST_STAGING="$PWD/rust/target/debug/edgebridge-stage" npm test
 ```
 
+## 由 Rust 路由接管 Mac 到 Windows 的拖放
+
+两端都使用当前分支重新构建 `edgebridge-input`。保留原生助手与两端配对的拖放协调器，Mac 侧协调器配置增加 `"routeBackend": "rust"`。其 `routeSocket` 指向隔离运行目录内的本地套接字，目录权限设为 `0700`。
+
+```text
+edgebridge-input PORT right LOCAL_CERT LOCAL_KEY PEER_CERT --drag-route SOCKET MAC WIN
+```
+
+`MAC` 和 `WIN` 对应协调器配置里的 `macName` 和 `target`。先启动 Windows 键鼠端和拖放协调器，然后启动 Mac 键鼠端，再启动 Mac 拖放协调器和原生助手。两边拖放协调器可沿用各自已有的文件传输配置。Rust 在文件准备好、源助手确认且物理左键仍按住时把指针交给 Windows，并在真实松手后触发目标端落地。该链路已通过模拟桌面的回环测试，Finder 到资源管理器仍需实机验证。
+
 ## 当前边界
 
 - 实验程序支持主屏左右相邻。Mac 的键鼠控制 Windows，Windows 屏幕左或右边缘把控制权交还给 Mac。Windows 作为物理输入源及多显示器还待接入。
 - 切屏时交换最长 64 KiB 的文本，返回时同步 Windows 上的改动。图片、文件剪贴板和停留在远端时的实时剪贴板同步仍待接入。
-- 独立 Rust 键鼠程序和原生拖放目前可分开验证。按住文件跨屏时所需的手势交接、原生拖放与 Rust 路由的整合、控制台整合以及替换当前部署还待完成。
+- Rust 原生拖放路由实验目前覆盖 Mac → Windows。反向交接、控制台整合以及替换当前部署还待完成。

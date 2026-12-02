@@ -47,8 +47,24 @@ pub fn input_permissions(request: bool) -> (bool, bool) {
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Captured {
-    Input { event: Input, x: i32, y: i32 },
+    Input {
+        event: Input,
+        x: i32,
+        y: i32,
+        source_pid: u32,
+        tag: u64,
+    },
     Disabled,
+}
+
+pub fn uptime_ms() -> u64 {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // CLOCK_UPTIME_RAW has the same origin as AppKit's system uptime.
+    unsafe { libc::clock_gettime(libc::CLOCK_UPTIME_RAW, &mut time) };
+    time.tv_sec as u64 * 1000 + time.tv_nsec as u64 / 1_000_000
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -106,6 +122,9 @@ pub fn run_capture(handle: impl Fn(Captured) -> Disposition) -> io::Result<()> {
                 event: input,
                 x: point.x as i32,
                 y: point.y as i32,
+                source_pid: event.get_integer_value_field(EventField::EVENT_SOURCE_UNIX_PROCESS_ID)
+                    as u32,
+                tag: event.get_integer_value_field(EventField::EVENT_SOURCE_USER_DATA) as u64,
             }) {
                 Disposition::Deliver => CallbackResult::Keep,
                 Disposition::Suppress => CallbackResult::Drop,

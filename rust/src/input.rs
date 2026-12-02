@@ -81,9 +81,13 @@ impl Screen {
             Edge::Left => x <= 0 && dx < 0,
             Edge::Right => x >= self.width as i32 - 1 && dx > 0,
         };
+        outward.then(|| self.position(y))
+    }
+
+    pub(crate) fn position(self, y: i32) -> u16 {
         let last_y = self.height - 1;
         let y = y.clamp(0, last_y as i32) as u32;
-        outward.then(|| (u64::from(y) * u64::from(u16::MAX) / u64::from(last_y)) as u16)
+        (u64::from(y) * u64::from(u16::MAX) / u64::from(last_y)) as u16
     }
 }
 
@@ -95,6 +99,8 @@ pub enum LocalAction {
     Suppress,
     /// Suppress locally while the peer is using the input lease.
     Forward { lease: u64, input: Input },
+    /// Keep ownership while the native destination has an active file drag.
+    FileMove { lease: u64, dx: i32, dy: i32 },
     /// Request a handoff. Keep local ownership until the peer acknowledges it.
     Offer { lease: u64, position: u16 },
 }
@@ -116,6 +122,7 @@ pub struct Router {
     screen: Screen,
     held: Held,
     disconnected: Held,
+    file_drag: Option<u64>,
 }
 
 impl Router {
@@ -127,6 +134,7 @@ impl Router {
             screen,
             held: Held::default(),
             disconnected: Held::default(),
+            file_drag: None,
         }
     }
 
@@ -136,6 +144,31 @@ impl Router {
             return LocalAction::Suppress;
         }
         self.held.update(input);
+        if let Some(lease) = self.file_drag {
+            if matches!(
+                input,
+                Input::Button {
+                    button: Button::Left,
+                    down: false
+                }
+            ) {
+                self.file_drag = None;
+                if self.owner == Owner::Offered(lease) {
+                    self.owner = Owner::Local;
+                }
+                return LocalAction::Suppress;
+            }
+            if self.owner == Owner::Offered(lease) {
+                if !self.held.only_left_button() {
+                    self.file_drag = None;
+                    self.owner = Owner::Local;
+                }
+                return LocalAction::Deliver;
+            }
+            if let Input::Move { dx, dy } = input {
+                return LocalAction::FileMove { lease, dx, dy };
+            }
+        }
         if let Owner::Remote(lease) = self.owner {
             return LocalAction::Forward { lease, input };
         }
@@ -172,7 +205,12 @@ impl Router {
     }
 
     pub fn acknowledge(&mut self, lease: u64) -> bool {
-        if self.owner != Owner::Offered(lease) || !self.held.is_empty() {
+        let eligible = if self.file_drag == Some(lease) {
+            self.held.only_left_button()
+        } else {
+            self.held.is_empty()
+        };
+        if self.owner != Owner::Offered(lease) || !eligible {
             return false;
         }
         self.owner = Owner::Remote(lease);
@@ -191,9 +229,32 @@ impl Router {
         self.owner == Owner::Remote(lease)
     }
 
+    pub(crate) fn is_primary(&self) -> bool {
+        !matches!(self.owner, Owner::Remote(_))
+    }
+
+    pub(crate) fn is_file_offer(&self, lease: u64) -> bool {
+        self.file_drag == Some(lease) && self.owner == Owner::Offered(lease)
+    }
+
+    pub(crate) fn offer_file_drag(&mut self) -> Option<u64> {
+        if self.owner != Owner::Local
+            || !self.held.only_left_button()
+            || !self.disconnected.is_empty()
+        {
+            return None;
+        }
+        let lease = self.next_lease;
+        self.next_lease = lease.checked_add(1)?;
+        self.owner = Owner::Offered(lease);
+        self.file_drag = Some(lease);
+        Some(lease)
+    }
+
     /// Restore the local pointer and consume outstanding forwarded physical releases.
     pub fn disconnect(&mut self) {
         let previous = std::mem::take(&mut self.owner);
+        self.file_drag = None;
         if matches!(previous, Owner::Remote(_)) {
             self.disconnected = std::mem::take(&mut self.held);
         }
@@ -202,6 +263,7 @@ impl Router {
     pub fn expire_offer(&mut self, lease: u64) {
         if self.owner == Owner::Offered(lease) {
             self.owner = Owner::Local;
+            self.file_drag = None;
         }
     }
 }
@@ -215,6 +277,10 @@ struct Held {
 impl Held {
     fn is_empty(&self) -> bool {
         self.buttons.is_empty() && self.keys.is_empty()
+    }
+
+    fn only_left_button(&self) -> bool {
+        self.keys.is_empty() && self.buttons.len() == 1 && self.buttons.contains(&Button::Left)
     }
 
     fn contains(&self, input: Input) -> bool {

@@ -158,6 +158,7 @@ if (config.role === 'destination') {
   server.on('error', error => { log({ event: 'control-error', error: error.message }); stop(); });
   server.listen(config.port, config.bind || '127.0.0.1', () => log({ event: 'destination-ready', port: server.address().port, mode: realFiles ? 'verified-file-transfer' : 'pre-positioned-fixture' }));
 } else if (config.role === 'source') {
+  const rustRoute = config.routeBackend === 'rust';
   const macEdge = process.env.EDGEBRIDGE_MAC_EDGE ?? config.macEdge ?? 'right';
   if (macEdge !== 'left' && macEdge !== 'right') throw Error('Mac edge must be left or right');
   const windowsEdge = macEdge === 'right' ? 'left' : 'right';
@@ -187,7 +188,7 @@ if (config.role === 'destination') {
   };
   forward = new SourceGesture({ route: command => route.send(command), remote: transferForward, native: writeNative,
     allowSelection: realFiles, validPath: path.isAbsolute, fixture: config.fixture, fixtureHash: sha256, source: config.macName, target: config.target, edge: macEdge });
-  reverse = config.windowsFixture || realFiles ? new SourceGesture({ route: command => route.send(command),
+  reverse = !rustRoute && (config.windowsFixture || realFiles) ? new SourceGesture({ route: command => route.send(command),
     native: command => link.send({ ...command, command: command.command === 'commit' ? 'source-commit' : 'source-reset' }),
     remote: command => realFiles && command.command === 'prepare' ? link.send({ command: 'transfer-source', id: command.id, generation: command.generation }) : writeNative({ ...command, command: 'incoming-' + command.command, ...(command.command === 'prepare' ? { paths: [config.macIncomingFixture || config.fixture] } : {}) }),
     fixture: config.windowsFixture, fixtureHash: sha256, source: config.target, target: config.macName, edge: windowsEdge,
@@ -274,6 +275,7 @@ if (config.role === 'destination') {
         if (event.event === 'source-ready') {
           nativePid = event.pid;
           if (event.accessibility !== true) { log({ event: 'native-error', error: 'Source helper is not Accessibility-authorized' }); stop(); }
+          else if (rustRoute) void route.send({ command: 'source-helper', pid: nativePid }).catch(stop);
         }
         if (event.event === 'source-stopped') stop();
         if (typeof event.event === 'string' && event.event.startsWith('source-')) sourceEvent(forward, reverse, event);

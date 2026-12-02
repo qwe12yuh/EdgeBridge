@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: MIT
 
 use std::io::{self, Read, Write};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver as Commands, RecvTimeoutError, SyncSender};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::clipboard::{self, Clipboard};
+use crate::drag_route::{Route, Switch};
 use crate::input::{Edge, Input, LocalAction, Receiver, Router, Screen};
 use crate::paired::Paired;
 use crate::wire::{Frame, VERSION};
@@ -17,6 +18,12 @@ pub struct Capture {
     router: Mutex<Router>,
     commands: SyncSender<Frame>,
     stopped: AtomicBool,
+    drag: Option<Drag>,
+}
+
+struct Drag {
+    route: Arc<Mutex<Route>>,
+    clock: fn() -> u64,
 }
 
 impl Capture {
@@ -28,9 +35,46 @@ impl Capture {
                 router,
                 commands,
                 stopped: AtomicBool::new(false),
+                drag: None,
             },
             receiver,
         )
+    }
+
+    pub fn attach_drag(mut self, route: Arc<Mutex<Route>>, clock: fn() -> u64) -> Self {
+        self.drag = Some(Drag { route, clock });
+        self
+    }
+
+    pub fn offer_file_drag(&self, request: Switch) {
+        let Some(drag) = &self.drag else { return };
+        let (Ok(mut router), Ok(mut route)) = (self.router.lock(), drag.route.lock()) else {
+            return;
+        };
+        let lease = (!self.is_stopped())
+            .then(|| router.offer_file_drag())
+            .flatten();
+        let armed = route.switching(request.generation, lease);
+        if let Some(lease) = lease
+            && (!armed
+                || self
+                    .commands
+                    .try_send(Frame::Offer {
+                        lease,
+                        position: request.position,
+                    })
+                    .is_err())
+        {
+            router.expire_offer(lease);
+            if armed {
+                route.disconnect();
+                self.stopped.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
     }
 
     /// Returns true when the event should be suppressed on the host.
@@ -38,22 +82,38 @@ impl Capture {
         let Ok(mut router) = self.router.lock() else {
             return false;
         };
+        let suppress_release = self.drag.as_ref().is_some_and(|drag| {
+            drag.route.lock().is_ok_and(|mut route| {
+                route.observe(input, point, router.is_primary(), (drag.clock)())
+            })
+        });
         let action = router.capture(input, point);
-        if self.stopped.load(Ordering::Acquire) {
+        if self.is_stopped() {
             router.disconnect();
-            return matches!(action, LocalAction::Suppress | LocalAction::Forward { .. });
+            return suppress_release
+                || matches!(
+                    action,
+                    LocalAction::Suppress
+                        | LocalAction::Forward { .. }
+                        | LocalAction::FileMove { .. }
+                );
         }
         let frame = match action {
-            LocalAction::Deliver => return false,
+            LocalAction::Deliver => return suppress_release,
             LocalAction::Suppress => return true,
             LocalAction::Offer { lease, position } => Frame::Offer { lease, position },
             LocalAction::Forward { lease, input } => Frame::Input { lease, input },
+            LocalAction::FileMove { lease, dx, dy } => Frame::FileMove { lease, dx, dy },
         };
         if self.commands.try_send(frame).is_err() {
             self.stopped.store(true, Ordering::Release);
             router.disconnect();
         }
-        matches!(action, LocalAction::Forward { .. })
+        suppress_release
+            || matches!(
+                action,
+                LocalAction::Forward { .. } | LocalAction::FileMove { .. }
+            )
     }
 
     pub fn stop(&self) {
@@ -61,6 +121,21 @@ impl Capture {
         if let Ok(mut router) = self.router.lock() {
             router.disconnect();
         }
+    }
+
+    fn activate_offer(&self, lease: u64) -> io::Result<bool> {
+        let mut router = self.router.lock().map_err(poisoned)?;
+        if router.is_file_offer(lease)
+            && !self.drag.as_ref().is_some_and(|drag| {
+                drag.route
+                    .lock()
+                    .is_ok_and(|route| route.waiting_for(lease, (drag.clock)()))
+            })
+        {
+            router.expire_offer(lease);
+            return Ok(false);
+        }
+        Ok(router.acknowledge(lease))
     }
 }
 
@@ -101,7 +176,7 @@ fn host_inner<S: Read + Write>(
                     Frame::Offer { lease, position },
                     Frame::Accepted { lease },
                 )?;
-                let accepted = capture.router.lock().map_err(poisoned)?.acknowledge(lease);
+                let accepted = capture.activate_offer(lease)?;
                 let next = if accepted {
                     Frame::Activated {
                         lease,
@@ -111,8 +186,14 @@ fn host_inner<S: Read + Write>(
                     Frame::Cancel { lease }
                 };
                 expect(peer, next, Frame::Applied { lease })?;
+                if accepted && let Some(drag) = &capture.drag {
+                    drag.route
+                        .lock()
+                        .map_err(poisoned)?
+                        .input_activated(lease, (drag.clock)());
+                }
             }
-            Ok(frame @ Frame::Input { lease, .. }) => {
+            Ok(frame @ (Frame::Input { lease, .. } | Frame::FileMove { lease, .. })) => {
                 if !capture.router.lock().map_err(poisoned)?.is_remote(lease) {
                     expect(peer, Frame::Cancel { lease }, Frame::Applied { lease })?;
                     continue;
@@ -124,13 +205,16 @@ fn host_inner<S: Read + Write>(
                         lease: active,
                         position,
                         clipboard: update,
-                    }) if active == lease => {
+                    }) if active == lease && matches!(frame, Frame::Input { .. }) => {
                         let returned = capture
                             .router
                             .lock()
                             .map_err(poisoned)?
                             .return_to_host(lease);
                         let answer = if returned {
+                            if let Some(drag) = &capture.drag {
+                                drag.route.lock().map_err(poisoned)?.input_returned();
+                            }
                             let (x, y) = screen.inside(edge, position);
                             place(x, y)?;
                             if let Some(text) = update {
@@ -265,6 +349,10 @@ fn receive_input<S: Read + Write>(
                     receiver.apply(lease, input);
                     peer.send(&Frame::Applied { lease })?;
                 }
+            }
+            Frame::FileMove { lease, dx, dy } if activated && receiver.has_lease(lease) => {
+                desktop.apply(Input::Move { dx, dy })?;
+                peer.send(&Frame::Applied { lease })?;
             }
             _ => return Err(bad_reply()),
         }

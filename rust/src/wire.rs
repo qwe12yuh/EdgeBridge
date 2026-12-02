@@ -9,7 +9,7 @@ use crate::input::Input;
 
 // JSON escapes ASCII control characters into six bytes each.
 const MAX_FRAME_BYTES: usize = 1024 + 6 * MAX_TEXT_BYTES;
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
 
 /// Input messages are scoped to a connection and a single handoff lease.
 /// This module only frames messages. A paired, authenticated transport must
@@ -37,6 +37,11 @@ pub enum Frame {
     Input {
         lease: u64,
         input: Input,
+    },
+    FileMove {
+        lease: u64,
+        dx: i32,
+        dy: i32,
     },
     Applied {
         lease: u64,

@@ -128,6 +128,7 @@ fn native_relay_drives_a_target_and_warps_home_only_after_return() {
     use std::sync::{Arc, Mutex, mpsc};
 
     use edgebridge_core::clipboard::Clipboard;
+    use edgebridge_core::drag_route::{Command, Route};
     use edgebridge_core::relay::{self, Capture, Destination};
 
     #[derive(Clone, Default)]
@@ -195,7 +196,13 @@ fn native_relay_drives_a_target_and_warps_home_only_after_return() {
 
     let source = Screen::new(1920, 1080).unwrap();
     let (capture, commands) = Capture::new(source, Edge::Right);
-    let capture = Arc::new(capture);
+    let route = Arc::new(Mutex::new(Route::new(
+        "Mac".into(),
+        "Win".into(),
+        Edge::Right,
+        source,
+    )));
+    let capture = Arc::new(capture.attach_drag(Arc::clone(&route), || 1_000));
     let owner = Arc::clone(&capture);
     let source_thread = thread::spawn(move || {
         let socket = TcpStream::connect(address).unwrap();
@@ -249,6 +256,92 @@ fn native_relay_drives_a_target_and_warps_home_only_after_return() {
     assert_eq!(home_at.0, 1918);
     assert!((538..=540).contains(&home_at.1));
     assert!(!capture.on_input(click[0], home_at));
+    assert!(!capture.on_input(click[1], home_at));
+
+    // A native file drag keeps the pointer on Windows even at its return
+    // edge until the real left up. Its buttons are owned by the native OLE loop.
+    let identity = "c5e925e5-1bcd-4ff1-82aa-7c56c6a5d1c1".to_owned();
+    let left_down = Input::Button {
+        button: Button::Left,
+        down: true,
+    };
+    let left_up = Input::Button {
+        button: Button::Left,
+        down: false,
+    };
+    let away = Input::Move { dx: 2, dy: 0 };
+    let drain = || route.lock().unwrap().drain().collect::<Vec<_>>();
+    {
+        let mut state = route.lock().unwrap();
+        state.command(Command::Heartbeat, 1_000);
+        state.command(Command::SourceHelper { pid: 63 }, 1_000);
+    }
+    assert!(!capture.on_input(left_down, home_at));
+    assert!(!capture.on_input(away, point));
+    route.lock().unwrap().tick(1_000);
+    assert_eq!(drain()[0]["event"], "candidate");
+    {
+        let mut state = route.lock().unwrap();
+        state.command(
+            Command::Prepare {
+                id: identity.clone(),
+                source: "Mac".into(),
+                target: "Win".into(),
+                edge: "right".into(),
+                observed_generation: 1,
+                observed_uptime_ms: 1_000.0,
+            },
+            1_000,
+        );
+        state.command(
+            Command::Ready {
+                id: identity.clone(),
+                generation: 1,
+            },
+            1_000,
+        );
+    }
+    assert_eq!(drain()[0]["event"], "prepared");
+    assert!(!capture.on_input(away, point));
+    route.lock().unwrap().tick(1_000);
+    assert_eq!(drain()[0]["event"], "commit");
+    let request = {
+        let mut state = route.lock().unwrap();
+        assert!(state.allow_source_release(1, 63, point.0, 1_000));
+        state
+            .command(
+                Command::SourceAccepted {
+                    id: identity,
+                    generation: 1,
+                },
+                1_000,
+            )
+            .unwrap()
+    };
+    capture.offer_file_drag(request);
+    assert_eq!(events.recv_timeout(timeout).unwrap(), None);
+    let deadline = std::time::Instant::now() + timeout;
+    while !drain().iter().any(|event| event["event"] == "entered") {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "drag lease did not activate"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(capture.on_input(towards_edge, point));
+    assert_eq!(events.recv_timeout(timeout).unwrap(), Some(towards_edge));
+    assert!(capture.on_input(towards_edge, point));
+    assert_eq!(events.recv_timeout(timeout).unwrap(), Some(towards_edge));
+    assert!(home.try_recv().is_err());
+    assert!(capture.on_input(left_up, point));
+    assert_eq!(drain()[0]["event"], "ended");
+    assert!(capture.on_input(click[0], point));
+    assert_eq!(events.recv_timeout(timeout).unwrap(), Some(click[0]));
+    assert!(capture.on_input(click[1], point));
+    assert_eq!(events.recv_timeout(timeout).unwrap(), Some(click[1]));
+    assert!(capture.on_input(towards_edge, point));
+    assert_eq!(home.recv_timeout(timeout).unwrap().0, 1918);
+
     capture.stop();
     source_thread.join().unwrap();
     assert_eq!(host_clipboard.read().as_deref(), Some("Windows 回到 Mac"));
