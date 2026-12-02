@@ -102,7 +102,7 @@ export async function gestureInbox(config, { authorized, verified, activePaths =
   pruneIntervalMs = 5 * 60 * 1000, maxAgeMs = 30 * 60 * 1000 }) {
   await pruneStagedInbox(config.inbox, { maxAgeMs, activeFolders: activePaths(), onError: onCleanupError });
   const server = await createReceiver({ cert: await fs.readFile(config.certificate), key: await fs.readFile(config.key),
-    token: config.token, inbox: config.inbox,
+    token: config.token, inbox: config.inbox, rustStagingBinary: config.rustStagingBinary,
     validateContext: (context, { entries }) => {
       if (!context || typeof context.gestureId !== 'string' || !Number.isInteger(context.generation) || !authorized(context)) throw Error('Gesture expired or upload not requested');
       if (entries.reduce((total, entry) => total + (entry.kind === 'file' ? entry.size : 0), 0) > (config.maxBytes || DRAG_BYTES)) throw Error('Current full-staging drag limit is 64 MiB');

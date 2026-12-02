@@ -2,7 +2,11 @@
 
 use std::io;
 
+use core_foundation::base::TCFType;
+use core_foundation::boolean::CFBoolean;
+use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
 use core_foundation::runloop::CFRunLoop;
+use core_foundation::string::{CFString, CFStringRef};
 use core_graphics::display::CGDisplay;
 use core_graphics::event::{
     CGEvent, CGEventTap, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement, CGEventType,
@@ -12,6 +16,35 @@ use core_graphics::geometry::CGPoint;
 
 use crate::input::{Button, Input, Key, Screen};
 
+#[link(name = "ApplicationServices", kind = "framework")]
+unsafe extern "C" {
+    fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> u8;
+    static kAXTrustedCheckOptionPrompt: CFStringRef;
+}
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGPreflightListenEventAccess() -> bool;
+    fn CGRequestListenEventAccess() -> bool;
+}
+
+pub fn input_permissions(request: bool) -> (bool, bool) {
+    // Apple owns the global key. The options dictionary stays alive for the FFI call.
+    let accessibility = unsafe {
+        let key = CFString::wrap_under_get_rule(kAXTrustedCheckOptionPrompt);
+        let options = CFDictionary::from_CFType_pairs(&[(key, CFBoolean::from(request))]);
+        AXIsProcessTrustedWithOptions(options.as_concrete_TypeRef()) != 0
+    };
+    // Asking here only opens the macOS authorization prompt for this app.
+    let monitoring = unsafe {
+        if request {
+            CGRequestListenEventAccess()
+        } else {
+            CGPreflightListenEventAccess()
+        }
+    };
+    (accessibility, monitoring)
+}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Captured {
     Input { event: Input, x: i32, y: i32 },

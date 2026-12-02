@@ -24,7 +24,8 @@ test('gesture context gates actual TLS uploads and native notification', async t
   let count = 0;
   async function harness(options) {
     const token = randomBytes(32).toString('hex'), inbox = path.join(root, `inbox-${count++}`);
-    const server = await createReceiver({ cert, key, token, inbox, ...options });
+    const server = await createReceiver({ cert, key, token, inbox,
+      rustStagingBinary: process.env.EDGEBRIDGE_TEST_RUST_STAGING, ...options });
     await new Promise(r => server.listen(0, '127.0.0.1', r));
     t.after(() => new Promise(r => { server.closeAllConnections(); server.close(r); }));
     return { inbox, peer: { baseURL: `https://127.0.0.1:${server.address().port}`, certificate: cert, token } };

@@ -3,6 +3,7 @@ import https from 'node:https';
 import fs from 'node:fs/promises';
 import { createReadStream, createWriteStream } from 'node:fs';
 import { createHash, randomUUID, timingSafeEqual, X509Certificate } from 'node:crypto';
+import { spawn } from 'node:child_process';
 import { pipeline } from 'node:stream/promises';
 import { Transform } from 'node:stream';
 import path from 'node:path';
@@ -17,8 +18,30 @@ async function jsonBody(req) {
   }
   return JSON.parse(Buffer.concat(chunks).toString('utf8'));
 }
-export async function createReceiver({ cert, key, token, inbox, onReceived = () => {}, validateContext }) {
+async function stageWithRust(binary, body, temporary, { size, sha256 }) {
+  const child = spawn(binary, [temporary, String(size), sha256], {
+    stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true,
+  });
+  const completed = new Promise((resolve, reject) => {
+    child.once('error', () => reject(Error('Could not start Rust staging helper')));
+    child.once('close', (code, signal) => {
+      if (code === 0) resolve();
+      else reject(Error(code === 2 ? 'Integrity mismatch' : `Rust staging helper failed (${signal || code})`));
+    });
+  });
+  try {
+    await Promise.all([pipeline(body, child.stdin), completed]);
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    await completed.catch(() => {});
+  }
+}
+
+export async function createReceiver({ cert, key, token, inbox, onReceived = () => {}, validateContext, rustStagingBinary }) {
   if (typeof token !== 'string' || token.length < 32) throw Error('Pairing token is too short');
+  if (rustStagingBinary !== undefined && (typeof rustStagingBinary !== 'string' || !path.isAbsolute(rustStagingBinary))) {
+    throw Error('Rust staging helper must be an absolute local path');
+  }
   await fs.mkdir(inbox, { recursive: true, mode: 0o700 });
   const sessions = new Map();
   let pendingOffers = 0;
@@ -74,14 +97,17 @@ export async function createReceiver({ cert, key, token, inbox, onReceived = () 
       const tmp = path.join(s.folder, `.edgebridge-part-${randomUUID()}`), target = path.join(s.folder, e.name);
       try {
         await fs.mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
-        const hash = createHash('sha256'); let count = 0;
-        const guard = new Transform({ transform(chunk, encoding, next) {
-          count += chunk.length;
-          if (count > e.size) return next(Error('File exceeds declared size'));
-          hash.update(chunk); next(null, chunk);
-        } });
-        await pipeline(req, guard, createWriteStream(tmp, { flags: 'wx', mode: 0o600 }));
-        if (count !== e.size || hash.digest('hex') !== e.sha256) throw Error('Integrity mismatch');
+        if (rustStagingBinary) await stageWithRust(rustStagingBinary, req, tmp, e);
+        else {
+          const hash = createHash('sha256'); let count = 0;
+          const guard = new Transform({ transform(chunk, encoding, next) {
+            count += chunk.length;
+            if (count > e.size) return next(Error('File exceeds declared size'));
+            hash.update(chunk); next(null, chunk);
+          } });
+          await pipeline(req, guard, createWriteStream(tmp, { flags: 'wx', mode: 0o600 }));
+          if (count !== e.size || hash.digest('hex') !== e.sha256) throw Error('Integrity mismatch');
+        }
         await fs.link(tmp, target); // atomic publication; never replace an existing destination
         s.complete.add(i);
         return reply(200, { verified: true });

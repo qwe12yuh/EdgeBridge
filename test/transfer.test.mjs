@@ -30,7 +30,9 @@ test('TLS transfer verifies bytes, retains sources and refuses invalid peers/upl
   const key = await fs.readFile(path.join(root, 'key.pem'));
   const token = randomBytes(32).toString('hex'), inbox = path.join(root, 'inbox');
   const events = []; let nativeResult;
-  const server = await createReceiver({ cert, key, token, inbox, onReceived: paths => { events.push(paths); return nativeResult; } });
+  const rustStagingBinary = process.env.EDGEBRIDGE_TEST_RUST_STAGING;
+  const server = await createReceiver({ cert, key, token, inbox, rustStagingBinary,
+    onReceived: paths => { events.push(paths); return nativeResult; } });
   await new Promise(r => server.listen(0, '127.0.0.1', r));
   t.after(() => new Promise(r => { server.closeAllConnections(); server.close(r); }));
   const peer = { baseURL: `https://127.0.0.1:${server.address().port}`, certificate: cert, token };
@@ -114,9 +116,10 @@ test('TLS transfer verifies bytes, retains sources and refuses invalid peers/upl
   await t.test('configuration check and staged inbox cleanup enforce safety boundaries', async () => {
     const validReceiver = path.join(root, 'receiver.local.json');
     await fs.writeFile(validReceiver, JSON.stringify({ bind: '127.0.0.1', port: 24814, token, inbox,
-      certificate: path.join(root, 'cert.pem'), key: path.join(root, 'key.pem'), maxBytes: 67108864 }));
+      certificate: path.join(root, 'cert.pem'), key: path.join(root, 'key.pem'), maxBytes: 67108864, rustStagingBinary }));
     const checked = await checkConfig(validReceiver);
     assert.equal(checked.kind, 'transport-receiver');
+    assert.equal(checked.staging, rustStagingBinary ? 'rust' : undefined);
     const badConfig = path.join(root, 'bad.local.json');
     await fs.writeFile(badConfig, JSON.stringify({ bind: '127.0.0.1', port: 24814, token: 'REPLACE_WITH_A_PRIVATE_PAIRING_TOKEN',
       inbox, certificate: path.join(root, 'cert.pem'), key: path.join(root, 'key.pem') }));

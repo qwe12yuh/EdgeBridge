@@ -12,6 +12,13 @@ fn main() -> std::io::Result<()> {
     use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
     let mut args: Vec<_> = std::env::args_os().skip(1).collect();
+    #[cfg(target_os = "macos")]
+    if args.len() == 1 && (args[0] == "--check-input" || args[0] == "--request-input") {
+        let (accessibility, monitoring) =
+            edgebridge_core::desktop::macos::input_permissions(args[0] == "--request-input");
+        println!("accessibility={accessibility} input-monitoring={monitoring}");
+        return Ok(());
+    }
     let probe = args.first().is_some_and(|arg| arg == "--probe");
     if probe {
         args.remove(0);

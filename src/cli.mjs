@@ -83,7 +83,7 @@ try {
     const config = await loadReceiverConfig(args[0]);
     const server = await createReceiver({
       cert: await fs.readFile(config.certificate), key: await fs.readFile(config.key),
-      token: config.token, inbox: config.inbox,
+      token: config.token, inbox: config.inbox, rustStagingBinary: config.rustStagingBinary,
       onReceived: async paths => {
         console.log(JSON.stringify({ event: 'received', paths }));
         if (config.nativeHelper) {
