@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 
+pub mod app;
+
 use std::io;
 
 use core_foundation::base::TCFType;
@@ -14,6 +16,7 @@ use core_graphics::event::{
 };
 use core_graphics::geometry::CGPoint;
 
+use crate::drag_route::{DESTINATION_CLEANUP_MARKER, DESTINATION_START_MARKER, NativeAction};
 use crate::input::{Button, Input, Key, Screen};
 
 #[link(name = "ApplicationServices", kind = "framework")]
@@ -53,24 +56,36 @@ pub enum Captured {
         y: i32,
         source_pid: u32,
         tag: u64,
+        number: i32,
+        now_ns: u64,
+    },
+    DestinationAvailable(bool),
+    AnnotatedDown {
+        tag: u64,
+        source: u32,
+        target: u32,
+        window: u32,
+    },
+    AnnotatedBalance {
+        generation: u32,
+        target: u32,
+        window: u32,
     },
     Disabled,
 }
 
 pub fn uptime_ms() -> u64 {
+    uptime_ns() / 1_000_000
+}
+
+fn uptime_ns() -> u64 {
     let mut time = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
     };
     // CLOCK_UPTIME_RAW has the same origin as AppKit's system uptime.
     unsafe { libc::clock_gettime(libc::CLOCK_UPTIME_RAW, &mut time) };
-    time.tv_sec as u64 * 1000 + time.tv_nsec as u64 / 1_000_000
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Disposition {
-    Deliver,
-    Suppress,
+    time.tv_sec as u64 * 1_000_000_000 + time.tv_nsec as u64
 }
 
 pub fn place_cursor(x: i32, y: i32) -> io::Result<()> {
@@ -86,7 +101,54 @@ pub fn screen() -> io::Result<Screen> {
 
 /// Runs the event tap on this thread until its run loop stops. The callback
 /// needs to return immediately; it must not wait for network I/O.
-pub fn run_capture(handle: impl Fn(Captured) -> Disposition) -> io::Result<()> {
+pub fn run_capture(
+    with_destination: bool,
+    handle: impl Fn(Captured) -> NativeAction,
+) -> io::Result<()> {
+    use CGEventType::*;
+    if !with_destination {
+        return capture_hid(&handle);
+    }
+    // The HID callback sees the source. This additional tap sees the actual
+    // destination chosen by WindowServer after the tagged event is routed.
+    CGEventTap::with_enabled(
+        CGEventTapLocation::AnnotatedSession,
+        CGEventTapPlacement::HeadInsertEventTap,
+        CGEventTapOptions::Default,
+        vec![LeftMouseDown, LeftMouseUp],
+        |_proxy, kind, event| {
+            if matches!(kind, TapDisabledByTimeout | TapDisabledByUserInput) {
+                handle(Captured::DestinationAvailable(false));
+                return CallbackResult::Keep;
+            }
+            let field = |key| event.get_integer_value_field(key);
+            let tag = field(EventField::EVENT_SOURCE_USER_DATA) as u64;
+            let action = match (kind, (tag >> 32) as u32) {
+                (LeftMouseDown, DESTINATION_START_MARKER) => Some(Captured::AnnotatedDown {
+                    tag, source: field(EventField::EVENT_SOURCE_UNIX_PROCESS_ID) as u32,
+                    target: field(EventField::EVENT_TARGET_UNIX_PROCESS_ID) as u32,
+                    window: field(EventField::MOUSE_EVENT_WINDOW_UNDER_MOUSE_POINTER_THAT_CAN_HANDLE_THIS_EVENT) as u32,
+                }),
+                (LeftMouseUp, DESTINATION_CLEANUP_MARKER) => Some(Captured::AnnotatedBalance {
+                    generation: tag as u32, target: field(EventField::EVENT_TARGET_UNIX_PROCESS_ID) as u32,
+                    window: field(EventField::MOUSE_EVENT_WINDOW_UNDER_MOUSE_POINTER_THAT_CAN_HANDLE_THIS_EVENT) as u32,
+                }),
+                _ => None,
+            };
+            if action.is_some_and(|action| handle(action) == NativeAction::Suppress) {
+                CallbackResult::Drop
+            } else {
+                CallbackResult::Keep
+            }
+        },
+        || {
+            handle(Captured::DestinationAvailable(true));
+            capture_hid(&handle)
+        },
+    ).map_err(|()| io::Error::new(io::ErrorKind::PermissionDenied, "macOS refused the destination event tap"))?
+}
+
+fn capture_hid(handle: &impl Fn(Captured) -> NativeAction) -> io::Result<()> {
     use CGEventType::*;
     CGEventTap::with_enabled(
         CGEventTapLocation::HID,
@@ -125,9 +187,26 @@ pub fn run_capture(handle: impl Fn(Captured) -> Disposition) -> io::Result<()> {
                 source_pid: event.get_integer_value_field(EventField::EVENT_SOURCE_UNIX_PROCESS_ID)
                     as u32,
                 tag: event.get_integer_value_field(EventField::EVENT_SOURCE_USER_DATA) as u64,
+                number: event.get_integer_value_field(EventField::MOUSE_EVENT_NUMBER) as i32,
+                now_ns: uptime_ns(),
             }) {
-                Disposition::Deliver => CallbackResult::Keep,
-                Disposition::Suppress => CallbackResult::Drop,
+                NativeAction::Deliver => CallbackResult::Keep,
+                NativeAction::Suppress => CallbackResult::Drop,
+                NativeAction::Hover => {
+                    event.set_type(MouseMoved);
+                    CallbackResult::Keep
+                }
+                NativeAction::Drag(number) => {
+                    event.set_type(LeftMouseDragged);
+                    event
+                        .set_integer_value_field(EventField::MOUSE_EVENT_NUMBER, i64::from(number));
+                    CallbackResult::Keep
+                }
+                NativeAction::BalanceRelease(generation) => {
+                    let tag = (u64::from(DESTINATION_CLEANUP_MARKER) << 32) | u64::from(generation);
+                    event.set_integer_value_field(EventField::EVENT_SOURCE_USER_DATA, tag as i64);
+                    CallbackResult::Keep
+                }
             }
         },
         CFRunLoop::run_current,

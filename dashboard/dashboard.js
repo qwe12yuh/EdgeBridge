@@ -49,6 +49,12 @@ function render(status) {
   mode.dataset.tone = tone;
   description.textContent = context;
   if (!['starting', 'stopping', 'switching'].includes(status.mode)) {
+    if (status.backend) document.getElementById('engine').textContent = status.backend === 'rust' ? 'Rust · 仅本机' : '仅本机';
+    if (status.backend === 'rust') {
+      document.getElementById('features').hidden = false;
+      indicator('drag', status.drag, '双向拖放就绪', '拖放未就绪');
+      indicator('clipboard', status.clipboard, '文本剪贴板就绪', '剪贴板未就绪');
+    }
     indicator('mac', status.mac, '已就绪', '未就绪');
     indicator('windows', status.windows, '已就绪', '未就绪');
     indicator('link', status.keyboard, '键鼠已连通', '键鼠未连通');

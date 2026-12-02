@@ -11,8 +11,30 @@ export async function connectControl({ host, port, certificate, token }) {
   socket.setNoDelay(true); socket.setTimeout(3000, () => socket.destroy(Error('Control lease expired')));
   await once(socket, 'secureConnect');
   const link = new JsonLines(socket);
-  await link.send({ command: 'hello', protocol: 1, token });
-  return link;
+  const accepted = new Promise((resolve, reject) => {
+    const finish = result => {
+      link.off('message', reply);
+      link.off('failure', failed);
+      link.off('closed', closed);
+      return result;
+    };
+    const failed = error => reject(finish(error));
+    const closed = () => failed(Error('Peer did not accept the control pairing'));
+    const reply = message => {
+      if (message.event === 'hello' && message.protocol === 1) resolve(finish());
+      else failed(Error('Unexpected control pairing response'));
+    };
+    link.once('message', reply);
+    link.once('failure', failed);
+    link.once('closed', closed);
+  });
+  try {
+    await Promise.all([link.send({ command: 'hello', protocol: 1, token }), accepted]);
+    return link;
+  } catch (error) {
+    socket.destroy();
+    throw error;
+  }
 }
 export function createControlServer({ cert, key, token, onConnection }) {
   if (typeof token !== 'string' || token.length < 32) throw Error('Control pairing token is too short');

@@ -27,10 +27,19 @@ pub enum Input {
     Button { button: Button, down: bool },
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Edge {
     Left,
     Right,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EdgeReport {
+    pub distance: u16,
+    pub position: u16,
+    pub outward: bool,
 }
 
 impl Edge {
@@ -89,6 +98,18 @@ impl Screen {
         let y = y.clamp(0, last_y as i32) as u32;
         (u64::from(y) * u64::from(u16::MAX) / u64::from(last_y)) as u16
     }
+
+    pub(crate) fn edge_distance(self, edge: Edge, x: i32) -> u16 {
+        u16::try_from(x.abs_diff(self.entry(edge, 0).0)).unwrap_or(u16::MAX)
+    }
+
+    pub(crate) fn edge_report(self, edge: Edge, (x, y): (i32, i32), dx: i32) -> EdgeReport {
+        EdgeReport {
+            distance: self.edge_distance(edge, x),
+            position: self.position(y),
+            outward: self.crossing(edge, x, y, dx).is_some(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -123,6 +144,7 @@ pub struct Router {
     held: Held,
     disconnected: Held,
     file_drag: Option<u64>,
+    file_return: Option<u64>,
 }
 
 impl Router {
@@ -135,6 +157,7 @@ impl Router {
             held: Held::default(),
             disconnected: Held::default(),
             file_drag: None,
+            file_return: None,
         }
     }
 
@@ -144,6 +167,9 @@ impl Router {
             return LocalAction::Suppress;
         }
         self.held.update(input);
+        if self.file_return.is_some() {
+            return LocalAction::Suppress;
+        }
         if let Some(lease) = self.file_drag {
             if matches!(
                 input,
@@ -218,7 +244,7 @@ impl Router {
     }
 
     pub fn return_to_host(&mut self, lease: u64) -> bool {
-        if self.owner != Owner::Remote(lease) || !self.held.is_empty() {
+        if !self.is_forwarding(lease) || !self.held.is_empty() {
             return false;
         }
         self.owner = Owner::Local;
@@ -229,8 +255,40 @@ impl Router {
         self.owner == Owner::Remote(lease)
     }
 
+    pub(crate) fn is_forwarding(&self, lease: u64) -> bool {
+        self.is_remote(lease) && self.file_return.is_none()
+    }
+
+    pub(crate) fn request_file_return(&mut self, lease: u64) -> bool {
+        if !self.is_forwarding(lease) || self.file_drag.is_some() || !self.held.only_left_button() {
+            return false;
+        }
+        self.file_return = Some(lease);
+        true
+    }
+
+    pub(crate) fn confirm_file_return(&mut self, lease: u64) -> bool {
+        if self.file_return != Some(lease) || !self.is_remote(lease) {
+            return false;
+        }
+        self.file_return = None;
+        self.owner = Owner::Local;
+        let left_is_held = self.held.buttons.remove(&Button::Left);
+        self.disconnected.buttons.append(&mut self.held.buttons);
+        self.disconnected.keys.append(&mut self.held.keys);
+        if left_is_held {
+            self.held.buttons.insert(Button::Left);
+        }
+        true
+    }
+
     pub(crate) fn is_primary(&self) -> bool {
         !matches!(self.owner, Owner::Remote(_))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn idle_on_primary(&self) -> bool {
+        self.owner == Owner::Local && self.held.is_empty() && self.disconnected.is_empty()
     }
 
     pub(crate) fn is_file_offer(&self, lease: u64) -> bool {
@@ -255,8 +313,10 @@ impl Router {
     pub fn disconnect(&mut self) {
         let previous = std::mem::take(&mut self.owner);
         self.file_drag = None;
+        self.file_return = None;
         if matches!(previous, Owner::Remote(_)) {
-            self.disconnected = std::mem::take(&mut self.held);
+            self.disconnected.buttons.append(&mut self.held.buttons);
+            self.disconnected.keys.append(&mut self.held.keys);
         }
     }
 
@@ -358,6 +418,19 @@ impl Receiver {
 
     pub(crate) fn has_lease(&self, lease: u64) -> bool {
         self.lease == Some(lease)
+    }
+
+    pub(crate) fn held_for_drag(&self, lease: u64) -> bool {
+        self.has_lease(lease) && self.held.only_left_button()
+    }
+
+    pub(crate) fn leave_for_file_drag(&mut self, lease: u64) -> bool {
+        if !self.held_for_drag(lease) {
+            return false;
+        }
+        self.lease = None;
+        self.held.buttons.remove(&Button::Left);
+        true
     }
 
     pub fn leave(&mut self, lease: u64) -> Option<Vec<Input>> {

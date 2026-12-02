@@ -123,12 +123,12 @@ fn paired_tcp_refuses_a_different_target_certificate() {
 }
 
 #[test]
-fn native_relay_drives_a_target_and_warps_home_only_after_return() {
+fn native_relay_keeps_clicks_clipboard_and_bidirectional_drag_handoffs_ordered() {
     use std::io;
     use std::sync::{Arc, Mutex, mpsc};
 
     use edgebridge_core::clipboard::Clipboard;
-    use edgebridge_core::drag_route::{Command, Route};
+    use edgebridge_core::drag_route::{Command, NativeAction, Route};
     use edgebridge_core::relay::{self, Capture, Destination};
 
     #[derive(Clone, Default)]
@@ -189,7 +189,7 @@ fn native_relay_drives_a_target_and_warps_home_only_after_return() {
             link,
             &mut desktop,
             Screen::new(2560, 1440).unwrap(),
-            Edge::Left,
+            None,
             &mut receiver_clipboard,
         )
     });
@@ -269,10 +269,11 @@ fn native_relay_drives_a_target_and_warps_home_only_after_return() {
         button: Button::Left,
         down: false,
     };
-    let away = Input::Move { dx: 2, dy: 0 };
+    let away = Input::Move { dx: 8, dy: 0 };
     let drain = || route.lock().unwrap().drain().collect::<Vec<_>>();
     {
         let mut state = route.lock().unwrap();
+        state.set_destination_available(true);
         state.command(Command::Heartbeat, 1_000);
         state.command(Command::SourceHelper { pid: 63 }, 1_000);
     }
@@ -311,14 +312,15 @@ fn native_relay_drives_a_target_and_warps_home_only_after_return() {
         state
             .command(
                 Command::SourceAccepted {
-                    id: identity,
+                    id: identity.clone(),
                     generation: 1,
+                    commit_token: None,
                 },
                 1_000,
             )
             .unwrap()
     };
-    capture.offer_file_drag(request);
+    capture.switch_file_drag(request);
     assert_eq!(events.recv_timeout(timeout).unwrap(), None);
     let deadline = std::time::Instant::now() + timeout;
     while !drain().iter().any(|event| event["event"] == "entered") {
@@ -341,6 +343,133 @@ fn native_relay_drives_a_target_and_warps_home_only_after_return() {
     assert_eq!(events.recv_timeout(timeout).unwrap(), Some(click[1]));
     assert!(capture.on_input(towards_edge, point));
     assert_eq!(home.recv_timeout(timeout).unwrap().0, 1918);
+    route.lock().unwrap().command(
+        Command::Finish {
+            id: identity,
+            generation: 1,
+        },
+        1_000,
+    );
+    drain();
+
+    // Re-enter Windows normally, start a different physical press there, and
+    // let its native source release the file before returning mouse control.
+    assert!(!capture.on_input(away, point));
+    assert_eq!(events.recv_timeout(timeout).unwrap(), None);
+    let number = -713;
+    let held_at = 1_000_000_000;
+    assert_eq!(
+        capture.on_hid(left_down, point, Some(number), held_at),
+        NativeAction::Suppress
+    );
+    assert_eq!(events.recv_timeout(timeout).unwrap(), Some(left_down));
+    let pull_left = Input::Move { dx: -9, dy: 0 };
+    let wait_for = |kind: &str| {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            route.lock().unwrap().tick(1_000);
+            if let Some(event) = drain().into_iter().find(|event| event["event"] == kind) {
+                break event;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "missing route event {kind}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    };
+    assert_eq!(
+        capture.on_hid(pull_left, point, Some(number), held_at),
+        NativeAction::Suppress
+    );
+    assert_eq!(events.recv_timeout(timeout).unwrap(), Some(pull_left));
+    let candidate = wait_for("candidate");
+    assert_eq!(candidate["source"], "Win");
+    assert_eq!(candidate["edge"], "left");
+    let identity = "01000002-1bcd-4ff1-82aa-7c56c6a5d1c1".to_owned();
+    let command = |command| route.lock().unwrap().command(command, 1_000);
+    command(Command::Prepare {
+        id: identity.clone(),
+        source: "Win".into(),
+        target: "Mac".into(),
+        edge: "left".into(),
+        observed_generation: 2,
+        observed_uptime_ms: 1000.0,
+    });
+    wait_for("prepared");
+    command(Command::Ready {
+        id: identity.clone(),
+        generation: 2,
+    });
+    assert_eq!(
+        capture.on_hid(pull_left, point, Some(number), held_at),
+        NativeAction::Suppress
+    );
+    assert_eq!(events.recv_timeout(timeout).unwrap(), Some(pull_left));
+    let token = wait_for("commit")["commitToken"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let request = command(Command::SourceAccepted {
+        id: identity.clone(),
+        generation: 2,
+        commit_token: Some(token),
+    })
+    .unwrap();
+    capture.switch_file_drag(request);
+    let home_at = home.recv_timeout(timeout).unwrap();
+    assert_eq!(wait_for("entered")["physicalDownEventNumber"], number);
+    assert!(
+        events.try_recv().is_err(),
+        "the source must not receive a duplicate left up"
+    );
+    assert_eq!(
+        capture.on_hid(pull_left, home_at, Some(number), held_at),
+        NativeAction::Hover
+    );
+    command(Command::DestinationStart {
+        id: identity.clone(),
+        generation: 2,
+        pid: 63,
+        window: 91,
+        physical_down_event_number: number,
+    });
+    let permit = wait_for("destination-start-permitted");
+    let tag = u64::from_str_radix(permit["nonce"].as_str().unwrap(), 16).unwrap();
+    {
+        let mut state = route.lock().unwrap();
+        assert!(state.admit_destination(tag, 63, number, 1000));
+        assert!(state.verify_destination(tag, 63, 63, 91, 1000));
+    }
+    command(Command::TargetStarted {
+        id: identity.clone(),
+        generation: 2,
+    });
+    wait_for("target-armed");
+    assert_eq!(
+        capture.on_hid(pull_left, home_at, Some(number), held_at),
+        NativeAction::Drag(number)
+    );
+    assert_eq!(
+        capture.on_hid(left_up, home_at, Some(number), held_at + 230),
+        NativeAction::Deliver
+    );
+    wait_for("ended");
+    command(Command::TargetEnded {
+        id: identity.clone(),
+        generation: 2,
+        native_ended_uptime_ms: 1000.0003,
+    });
+    assert_eq!(
+        wait_for("target-ended-verified")["physicalUpUptimeMs"],
+        1000.00023
+    );
+    command(Command::Finish {
+        id: identity,
+        generation: 2,
+    });
+    assert!(!capture.on_input(click[0], home_at));
+    assert!(!capture.on_input(click[1], home_at));
 
     capture.stop();
     source_thread.join().unwrap();

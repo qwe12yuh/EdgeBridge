@@ -1,5 +1,7 @@
 # 本地控制台
 
+自研 Rust 版的启动、授权与配置在 [Rust 控制台说明](../rust/README.md#配对与控制台)。
+
 控制台用于启动或停止**已经部署好**的 EdgeBridge 双机环境。先按[双机部署指南](SETUP.md)编译、配对并运行一次，确认两个方向均能完成文件拖放。控制台运行在 Mac，依赖已有 SSH 授权和 Windows 交互任务。
 
 将下面的 JSON 保存到仓库之外（默认 `~/.edgebridge-lab/dashboard.local.json`），把示例路径替换为你的绝对路径。保留目录中的既有配置；这个 JSON 无需填入口令。

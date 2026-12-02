@@ -1,0 +1,24 @@
+{
+  "backend": "rust",
+  "port": 24826,
+  "layout": "mac-left",
+  "stateDirectory": "/Users/you/.edgebridge-rust",
+  "sourceConfig": "/Users/you/.edgebridge-rust/pair/mac/mac.local.json",
+  "inputApp": "/Users/you/.edgebridge-rust/apps/EdgeBridgeRust.app",
+  "coordinatorScript": "/absolute/path/to/EdgeBridge/src/gesture-lab.mjs",
+  "windowsHost": "windows-peer",
+  "windowsTasks": {
+    "input": "EdgeBridge-Rust-Input",
+    "gesture": "EdgeBridge-Rust-Drag"
+  },
+  "inputCertificates": {
+    "certificate": "/Users/you/.edgebridge-rust/input/mac-cert.pem",
+    "key": "/Users/you/.edgebridge-rust/input/mac-key.pem",
+    "peer": "/Users/you/.edgebridge-rust/input/windows-cert.pem"
+  },
+  "inputPort": 24891,
+  "windowsInputPort": 24891,
+  "windowsControlPort": 24893,
+  "windowsUploadPort": 24895,
+  "windowsMacUploadPort": 24894
+}

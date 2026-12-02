@@ -3,6 +3,9 @@
 pub const MAX_TEXT_BYTES: usize = 64 * 1024;
 
 pub trait Clipboard {
+    fn available(&self) -> bool {
+        true
+    }
     fn read(&mut self) -> Option<String>;
     fn write(&mut self, text: String);
 }
@@ -16,6 +19,10 @@ pub struct Native(pub Option<arboard::Clipboard>);
 
 #[cfg(any(target_os = "macos", windows))]
 impl Clipboard for Native {
+    fn available(&self) -> bool {
+        self.0.is_some()
+    }
+
     fn read(&mut self) -> Option<String> {
         self.0.as_mut()?.get_text().ok()
     }

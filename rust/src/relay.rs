@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::clipboard::{self, Clipboard};
-use crate::drag_route::{Route, Switch};
+use crate::drag_route::{Direction, NativeAction, Route, Switch};
 use crate::input::{Edge, Input, LocalAction, Receiver, Router, Screen};
 use crate::paired::Paired;
 use crate::wire::{Frame, VERSION};
@@ -18,6 +18,8 @@ pub struct Capture {
     router: Mutex<Router>,
     commands: SyncSender<Frame>,
     stopped: AtomicBool,
+    connected: AtomicBool,
+    clipboard_connected: AtomicBool,
     drag: Option<Drag>,
 }
 
@@ -35,6 +37,8 @@ impl Capture {
                 router,
                 commands,
                 stopped: AtomicBool::new(false),
+                connected: AtomicBool::new(false),
+                clipboard_connected: AtomicBool::new(false),
                 drag: None,
             },
             receiver,
@@ -46,29 +50,31 @@ impl Capture {
         self
     }
 
-    pub fn offer_file_drag(&self, request: Switch) {
+    pub fn switch_file_drag(&self, request: Switch) {
         let Some(drag) = &self.drag else { return };
         let (Ok(mut router), Ok(mut route)) = (self.router.lock(), drag.route.lock()) else {
             return;
         };
-        let lease = (!self.is_stopped())
-            .then(|| router.offer_file_drag())
-            .flatten();
-        let armed = route.switching(request.generation, lease);
-        if let Some(lease) = lease
-            && (!armed
-                || self
-                    .commands
-                    .try_send(Frame::Offer {
-                        lease,
-                        position: request.position,
-                    })
-                    .is_err())
-        {
-            router.expire_offer(lease);
-            if armed {
-                route.disconnect();
+        if self.is_stopped() || !route.can_switch(request.generation) {
+            return;
+        }
+        let lease = match request.direction {
+            Direction::ToWindows => router.offer_file_drag(),
+            Direction::ToMac => request
+                .source_lease
+                .filter(|lease| router.request_file_return(*lease)),
+        };
+        route.switching(request.generation, lease);
+        if let Some(lease) = lease {
+            let position = request.position;
+            let frame = match request.direction {
+                Direction::ToWindows => Frame::Offer { lease, position },
+                Direction::ToMac => Frame::ReturnFile { lease, position },
+            };
+            if self.commands.try_send(frame).is_err() {
                 self.stopped.store(true, Ordering::Release);
+                route.disconnect();
+                router.disconnect();
             }
         }
     }
@@ -77,31 +83,84 @@ impl Capture {
         self.stopped.load(Ordering::Acquire)
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn is_connected(&self) -> bool {
+        self.connected.load(Ordering::Acquire) && !self.is_stopped()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn clipboard_connected(&self) -> bool {
+        self.is_connected() && self.clipboard_connected.load(Ordering::Acquire)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn idle_on_primary(&self) -> bool {
+        self.router
+            .lock()
+            .is_ok_and(|router| router.idle_on_primary())
+    }
+
     /// Returns true when the event should be suppressed on the host.
     pub fn on_input(&self, input: Input, point: (i32, i32)) -> bool {
+        let now = self
+            .drag
+            .as_ref()
+            .map_or(0, |drag| (drag.clock)() * 1_000_000);
+        self.on_hid(input, point, None, now) == NativeAction::Suppress
+    }
+
+    pub fn on_hid(
+        &self,
+        input: Input,
+        point: (i32, i32),
+        number: Option<i32>,
+        now_ns: u64,
+    ) -> NativeAction {
         let Ok(mut router) = self.router.lock() else {
-            return false;
+            return NativeAction::Deliver;
         };
-        let suppress_release = self.drag.as_ref().is_some_and(|drag| {
-            drag.route.lock().is_ok_and(|mut route| {
-                route.observe(input, point, router.is_primary(), (drag.clock)())
+        let (native, generation) = self
+            .drag
+            .as_ref()
+            .and_then(|drag| {
+                drag.route.lock().ok().map(|mut route| {
+                    let native =
+                        route.observe_hid(input, point, router.is_primary(), number, now_ns);
+                    (native, route.remote_generation())
+                })
             })
-        });
+            .unwrap_or((NativeAction::Deliver, None));
         let action = router.capture(input, point);
+        if matches!(
+            native,
+            NativeAction::BalanceRelease(_) | NativeAction::Suppress
+        ) {
+            return native;
+        }
         if self.is_stopped() {
             router.disconnect();
-            return suppress_release
-                || matches!(
-                    action,
-                    LocalAction::Suppress
-                        | LocalAction::Forward { .. }
-                        | LocalAction::FileMove { .. }
-                );
+            return if matches!(
+                action,
+                LocalAction::Suppress | LocalAction::Forward { .. } | LocalAction::FileMove { .. }
+            ) {
+                NativeAction::Suppress
+            } else {
+                native
+            };
         }
         let frame = match action {
-            LocalAction::Deliver => return suppress_release,
-            LocalAction::Suppress => return true,
+            LocalAction::Deliver => return native,
+            LocalAction::Suppress => return NativeAction::Suppress,
             LocalAction::Offer { lease, position } => Frame::Offer { lease, position },
+            LocalAction::Forward {
+                lease,
+                input: Input::Move { dx, dy },
+            } if let Some(generation) = generation => Frame::DragMotion {
+                lease,
+                generation,
+                dx,
+                dy,
+            },
             LocalAction::Forward { lease, input } => Frame::Input { lease, input },
             LocalAction::FileMove { lease, dx, dy } => Frame::FileMove { lease, dx, dy },
         };
@@ -109,11 +168,14 @@ impl Capture {
             self.stopped.store(true, Ordering::Release);
             router.disconnect();
         }
-        suppress_release
-            || matches!(
-                action,
-                LocalAction::Forward { .. } | LocalAction::FileMove { .. }
-            )
+        if matches!(
+            action,
+            LocalAction::Forward { .. } | LocalAction::FileMove { .. }
+        ) {
+            NativeAction::Suppress
+        } else {
+            native
+        }
     }
 
     pub fn stop(&self) {
@@ -136,6 +198,20 @@ impl Capture {
             return Ok(false);
         }
         Ok(router.acknowledge(lease))
+    }
+
+    fn finish_file_return(&self, lease: u64) -> io::Result<()> {
+        let mut router = self.router.lock().map_err(poisoned)?;
+        if !router.confirm_file_return(lease) {
+            return Err(bad_reply());
+        }
+        if let Some(drag) = &self.drag {
+            drag.route
+                .lock()
+                .map_err(poisoned)?
+                .file_returned(lease, (drag.clock)());
+        }
+        Ok(())
     }
 }
 
@@ -162,11 +238,28 @@ fn host_inner<S: Read + Write>(
     place: impl Fn(i32, i32) -> io::Result<()>,
     clipboard: &mut impl Clipboard,
 ) -> io::Result<()> {
-    expect(
-        peer,
-        Frame::Hello { version: VERSION },
-        Frame::Hello { version: VERSION },
-    )?;
+    let hello = Frame::Hello {
+        version: VERSION,
+        receiver_edge: edge.opposite(),
+        clipboard: clipboard.available(),
+    };
+    peer.send(&hello)?;
+    let Some(Frame::Hello {
+        version: VERSION,
+        receiver_edge,
+        clipboard: has_clipboard,
+    }) = peer.receive()?
+    else {
+        return Err(bad_reply());
+    };
+    if receiver_edge != edge.opposite() {
+        return Err(bad_reply());
+    }
+    let share_clipboard = clipboard.available() && has_clipboard;
+    capture
+        .clipboard_connected
+        .store(share_clipboard, Ordering::Release);
+    capture.connected.store(true, Ordering::Release);
     let mut heartbeat = 0;
     while !capture.stopped.load(Ordering::Acquire) {
         match commands.recv_timeout(Duration::from_millis(500)) {
@@ -180,7 +273,11 @@ fn host_inner<S: Read + Write>(
                 let next = if accepted {
                     Frame::Activated {
                         lease,
-                        clipboard: clipboard::bounded(clipboard),
+                        clipboard: if share_clipboard {
+                            clipboard::bounded(clipboard)
+                        } else {
+                            None
+                        },
                     }
                 } else {
                     Frame::Cancel { lease }
@@ -193,14 +290,46 @@ fn host_inner<S: Read + Write>(
                         .input_activated(lease, (drag.clock)());
                 }
             }
-            Ok(frame @ (Frame::Input { lease, .. } | Frame::FileMove { lease, .. })) => {
-                if !capture.router.lock().map_err(poisoned)?.is_remote(lease) {
-                    expect(peer, Frame::Cancel { lease }, Frame::Applied { lease })?;
+            Ok(Frame::ReturnFile { lease, position }) => {
+                expect(
+                    peer,
+                    Frame::ReturnFile { lease, position },
+                    Frame::ReturnedFile { lease },
+                )?;
+                let (x, y) = screen.inside(edge, position);
+                place(x, y)?;
+                capture.finish_file_return(lease)?;
+            }
+            Ok(
+                frame @ (Frame::Input { lease, .. }
+                | Frame::FileMove { lease, .. }
+                | Frame::DragMotion { lease, .. }),
+            ) => {
+                if !capture
+                    .router
+                    .lock()
+                    .map_err(poisoned)?
+                    .is_forwarding(lease)
+                {
                     continue;
                 }
                 peer.send(&frame)?;
                 match peer.receive()? {
                     Some(Frame::Applied { lease: active }) if lease == active => {}
+                    Some(Frame::EdgeContact {
+                        lease: active,
+                        generation,
+                        report,
+                    }) if active == lease
+                        && matches!(frame, Frame::DragMotion { generation: expected, .. } if generation == expected) =>
+                    {
+                        if let Some(drag) = &capture.drag {
+                            drag.route
+                                .lock()
+                                .map_err(poisoned)?
+                                .observe_remote_edge(lease, generation, report);
+                        }
+                    }
                     Some(Frame::Return {
                         lease: active,
                         position,
@@ -217,7 +346,7 @@ fn host_inner<S: Read + Write>(
                             }
                             let (x, y) = screen.inside(edge, position);
                             place(x, y)?;
-                            if let Some(text) = update {
+                            if share_clipboard && let Some(text) = update {
                                 clipboard.write(text);
                             }
                             Frame::Returned { lease }
@@ -259,7 +388,7 @@ pub fn target<S: Read + Write>(
     mut peer: Paired<S>,
     desktop: &mut impl Destination,
     screen: Screen,
-    edge: Edge,
+    edge: Option<Edge>,
     clipboard: &mut impl Clipboard,
 ) -> io::Result<()> {
     let mut receiver = Receiver::default();
@@ -277,14 +406,30 @@ fn receive_input<S: Read + Write>(
     peer: &mut Paired<S>,
     desktop: &mut impl Destination,
     screen: Screen,
-    edge: Edge,
+    configured_edge: Option<Edge>,
     receiver: &mut Receiver,
     clipboard: &mut impl Clipboard,
 ) -> io::Result<()> {
-    if peer.receive()? != Some(Frame::Hello { version: VERSION }) {
+    let Some(Frame::Hello {
+        version: VERSION,
+        receiver_edge: edge,
+        clipboard: has_clipboard,
+    }) = peer.receive()?
+    else {
         return Err(bad_reply());
+    };
+    if configured_edge.is_some_and(|configured| configured != edge) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "input screen edge disagrees with the host",
+        ));
     }
-    peer.send(&Frame::Hello { version: VERSION })?;
+    let share_clipboard = clipboard.available() && has_clipboard;
+    peer.send(&Frame::Hello {
+        version: VERSION,
+        receiver_edge: edge,
+        clipboard: share_clipboard,
+    })?;
     let mut activated = false;
     let mut initial_text = None;
     while let Some(frame) = peer.receive()? {
@@ -298,10 +443,12 @@ fn receive_input<S: Read + Write>(
                         clipboard: text,
                     }) if active == lease => {
                         let (x, y) = screen.inside(edge, position);
-                        if let Some(text) = text {
-                            clipboard.write(text);
+                        if share_clipboard {
+                            if let Some(text) = text {
+                                clipboard.write(text);
+                            }
+                            initial_text = clipboard::bounded(clipboard);
                         }
-                        initial_text = clipboard::bounded(clipboard);
                         desktop.place(x, y)?;
                         activated = true;
                     }
@@ -329,8 +476,12 @@ fn receive_input<S: Read + Write>(
                     None
                 };
                 if let Some(position) = should_return {
-                    let update = clipboard::bounded(clipboard)
-                        .filter(|text| Some(text) != initial_text.as_ref());
+                    let update = if share_clipboard {
+                        clipboard::bounded(clipboard)
+                            .filter(|text| Some(text) != initial_text.as_ref())
+                    } else {
+                        None
+                    };
                     peer.send(&Frame::Return {
                         lease,
                         position,
@@ -353,6 +504,34 @@ fn receive_input<S: Read + Write>(
             Frame::FileMove { lease, dx, dy } if activated && receiver.has_lease(lease) => {
                 desktop.apply(Input::Move { dx, dy })?;
                 peer.send(&Frame::Applied { lease })?;
+            }
+            Frame::DragMotion {
+                lease,
+                generation,
+                dx,
+                dy,
+            } if activated && receiver.has_lease(lease) => {
+                let report = if receiver.held_for_drag(lease) {
+                    Some(screen.edge_report(edge, desktop.cursor()?, dx))
+                } else {
+                    None
+                };
+                desktop.apply(Input::Move { dx, dy })?;
+                if let Some(report) = report {
+                    peer.send(&Frame::EdgeContact {
+                        lease,
+                        generation,
+                        report,
+                    })?;
+                } else {
+                    peer.send(&Frame::Applied { lease })?;
+                }
+            }
+            Frame::ReturnFile { lease, .. } if activated && receiver.leave_for_file_drag(lease) => {
+                // The native Windows source already released its own OLE drag.
+                // Retire the button ledger without sending another left-button up.
+                activated = false;
+                peer.send(&Frame::ReturnedFile { lease })?;
             }
             _ => return Err(bad_reply()),
         }

@@ -113,7 +113,7 @@ fn serve_client(
                         input.clear();
                         let request = route.lock().map_err(state_error)?.command(command, clock());
                         if let Some(request) = request {
-                            capture.offer_file_drag(request);
+                            capture.switch_file_drag(request);
                         }
                     } else {
                         if input.len() == MAX_COMMAND {
@@ -138,7 +138,13 @@ fn serve_client(
             route.tick(clock());
             route.drain().collect()
         };
-        for event in events {
+        for mut event in events {
+            if event["event"] == "status" {
+                event["inputConnected"] = capture.is_connected().into();
+                event["clipboardConnected"] = capture.clipboard_connected().into();
+                event["inputIdle"] = capture.idle_on_primary().into();
+                event["inputPid"] = std::process::id().into();
+            }
             serde_json::to_writer(&mut stream, &event).map_err(io::Error::other)?;
             stream.write_all(b"\n")?;
         }

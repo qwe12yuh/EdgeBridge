@@ -5,11 +5,11 @@ use std::io::{self, BufRead, Write};
 use serde::{Deserialize, Serialize};
 
 use crate::clipboard::MAX_TEXT_BYTES;
-use crate::input::Input;
+use crate::input::{Edge, EdgeReport, Input};
 
 // JSON escapes ASCII control characters into six bytes each.
 const MAX_FRAME_BYTES: usize = 1024 + 6 * MAX_TEXT_BYTES;
-pub const VERSION: u16 = 2;
+pub const VERSION: u16 = 3;
 
 /// Input messages are scoped to a connection and a single handoff lease.
 /// This module only frames messages. A paired, authenticated transport must
@@ -19,6 +19,8 @@ pub const VERSION: u16 = 2;
 pub enum Frame {
     Hello {
         version: u16,
+        receiver_edge: Edge,
+        clipboard: bool,
     },
     Offer {
         lease: u64,
@@ -43,6 +45,17 @@ pub enum Frame {
         dx: i32,
         dy: i32,
     },
+    DragMotion {
+        lease: u64,
+        generation: u32,
+        dx: i32,
+        dy: i32,
+    },
+    EdgeContact {
+        lease: u64,
+        generation: u32,
+        report: EdgeReport,
+    },
     Applied {
         lease: u64,
     },
@@ -52,6 +65,13 @@ pub enum Frame {
         clipboard: Option<String>,
     },
     Returned {
+        lease: u64,
+    },
+    ReturnFile {
+        lease: u64,
+        position: u16,
+    },
+    ReturnedFile {
         lease: u64,
     },
     Ping {
@@ -132,7 +152,11 @@ mod tests {
     #[test]
     fn handles_fragmented_input_and_multiple_frames_in_one_buffer() {
         let events = [
-            Frame::Hello { version: VERSION },
+            Frame::Hello {
+                version: VERSION,
+                receiver_edge: Edge::Left,
+                clipboard: true,
+            },
             Frame::Offer {
                 lease: 1,
                 position: 45,

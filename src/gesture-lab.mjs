@@ -188,7 +188,7 @@ if (config.role === 'destination') {
   };
   forward = new SourceGesture({ route: command => route.send(command), remote: transferForward, native: writeNative,
     allowSelection: realFiles, validPath: path.isAbsolute, fixture: config.fixture, fixtureHash: sha256, source: config.macName, target: config.target, edge: macEdge });
-  reverse = !rustRoute && (config.windowsFixture || realFiles) ? new SourceGesture({ route: command => route.send(command),
+  reverse = config.windowsFixture || realFiles ? new SourceGesture({ route: command => route.send(command),
     native: command => link.send({ ...command, command: command.command === 'commit' ? 'source-commit' : 'source-reset' }),
     remote: command => realFiles && command.command === 'prepare' ? link.send({ command: 'transfer-source', id: command.id, generation: command.generation }) : writeNative({ ...command, command: 'incoming-' + command.command, ...(command.command === 'prepare' ? { paths: [config.macIncomingFixture || config.fixture] } : {}) }),
     fixture: config.windowsFixture, fixtureHash: sha256, source: config.target, target: config.macName, edge: windowsEdge,
@@ -229,7 +229,8 @@ if (config.role === 'destination') {
     gesture.source(event);
   };
   route.on('message', event => {
-    log({ component: 'router', ...event });
+    const identity = rustRoute && event.event === 'status' ? { coordinatorPid: process.pid, helperPid: nativePid } : {};
+    log({ component: 'router', ...event, ...identity });
     if (event.event === 'candidate' || event.event === 'candidate-ended') {
       if (!nativePid) return; // do not capture a source drag before the Mac endpoint exists
       const command = { ...event, command: event.event, time: Date.now() }; delete command.event;
@@ -299,7 +300,7 @@ if (config.role === 'destination') {
       catch { log({ event: 'native-error', error: 'Source helper exited' }); stop(); return; }
     }
     void route.send({ command: 'heartbeat' }).catch(stop);
-    if (++tickCount % 4 === 0 && !gestures.some(gesture => gesture.session)) void route.send({ command: 'status' }).catch(stop);
+    if (++tickCount % 4 === 0 && (rustRoute || !gestures.some(gesture => gesture.session))) void route.send({ command: 'status' }).catch(stop);
     void link.send({ command: 'heartbeat' }).catch(stop);
     if (!heartbeatWriting) {
       heartbeatWriting = true;

@@ -4,6 +4,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createManagedRuntime } from './dashboard-runtime.mjs';
+import { createRustRuntime } from './rust-dashboard-runtime.mjs';
 import { layouts } from './dashboard-layout.mjs';
 
 const assets = {
@@ -63,7 +64,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const config = JSON.parse(await readFile(file, 'utf8'));
   const port = config.port ?? 24816;
   if (!Number.isInteger(port) || port < 1024 || port > 65535) throw Error('控制面板端口无效。');
-  createDashboard(await createManagedRuntime(config)).listen(port, '127.0.0.1', () => {
+  const runtime = await (config.backend === 'rust' ? createRustRuntime(config) : createManagedRuntime(config));
+  createDashboard(runtime).listen(port, '127.0.0.1', () => {
     console.log(`EdgeBridge 控制台：http://127.0.0.1:${port}/`);
   });
 }

@@ -12,7 +12,7 @@
   <main>
     <header>
       <a class="brand" href="/" aria-label="EdgeBridge 控制台"><span class="mark" aria-hidden="true">⇄</span><span>EdgeBridge <small>DEVICE CONTROL</small></span></a>
-      <span class="tag"><i></i> 仅本机</span>
+      <span class="tag"><i></i> <span id="engine">仅本机</span></span>
     </header>
     <section class="panel" aria-labelledby="title">
       <div class="eyebrow">WORKSPACE / 双机工作区</div>
@@ -21,6 +21,10 @@
         <span class="pill" id="mode" role="status">正在检查</span>
       </div>
       <p id="description">查看 Mac 与 Windows 的连接状态。</p>
+      <div class="layout-badges" id="features" hidden>
+        <span id="drag" class="indicator">拖放检查中</span>
+        <span id="clipboard" class="indicator">剪贴板检查中</span>
+      </div>
       <div class="actions">
         <button id="start" type="button" disabled>启动协同</button>
         <button id="stop" type="button" disabled>停止协同</button>

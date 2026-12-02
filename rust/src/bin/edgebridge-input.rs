@@ -6,6 +6,8 @@ fn main() -> std::io::Result<()> {
     use std::net::{Ipv4Addr, SocketAddrV4};
     use std::path::PathBuf;
 
+    #[cfg(target_os = "macos")]
+    use edgebridge_core::desktop::macos::app::run;
     use edgebridge_core::input::Edge;
     use edgebridge_core::paired::Identity;
     use rustls::pki_types::pem::PemObject;
@@ -47,7 +49,7 @@ fn main() -> std::io::Result<()> {
     if args.len() != 5 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "usage: edgebridge-input [--probe] PORT left|right LOCAL_CERT LOCAL_KEY PEER_CERT [--drag-route SOCKET MAC WIN]",
+            "usage: edgebridge-input [--probe] PORT left|right|auto LOCAL_CERT LOCAL_KEY PEER_CERT [--drag-route SOCKET MAC WIN]",
         ));
     }
     let port = args[0]
@@ -56,8 +58,9 @@ fn main() -> std::io::Result<()> {
         .filter(|port| *port >= 1024)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid local port"))?;
     let edge = match args[1].to_str() {
-        Some("left") => Edge::Left,
-        Some("right") => Edge::Right,
+        Some("left") => Some(Edge::Left),
+        Some("right") => Some(Edge::Right),
+        Some("auto") if cfg!(windows) => None,
         _ => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -73,6 +76,13 @@ fn main() -> std::io::Result<()> {
     };
     let expected =
         CertificateDer::from_pem_file(PathBuf::from(&args[4])).map_err(io::Error::other)?;
+    #[cfg(target_os = "macos")]
+    let edge = edge.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Mac must specify left or right",
+        )
+    })?;
     run(
         SocketAddrV4::new(Ipv4Addr::LOCALHOST, port),
         edge,
@@ -84,143 +94,10 @@ fn main() -> std::io::Result<()> {
     )
 }
 
-#[cfg(target_os = "macos")]
-fn run(
-    address: std::net::SocketAddrV4,
-    edge: edgebridge_core::input::Edge,
-    identity: edgebridge_core::paired::Identity,
-    expected: rustls::pki_types::CertificateDer<'static>,
-    probe: bool,
-    drag: Option<(std::path::PathBuf, String, String)>,
-) -> std::io::Result<()> {
-    use std::io;
-    use std::net::TcpStream;
-    use std::sync::{Arc, Mutex};
-    use std::thread;
-    use std::time::Duration;
-
-    use core_foundation::runloop::CFRunLoop;
-    use edgebridge_core::clipboard;
-    use edgebridge_core::desktop::macos::{self, Captured, Disposition};
-    use edgebridge_core::drag_route::{Route, SOURCE_RELEASE_MARKER};
-    use edgebridge_core::drag_socket::Socket;
-    use edgebridge_core::input::{Button, Input};
-    use edgebridge_core::{paired, relay};
-    use rustls::pki_types::ServerName;
-
-    let socket = TcpStream::connect_timeout(&address.into(), Duration::from_secs(3))?;
-    let mut peer = paired::connect(
-        socket,
-        identity,
-        expected,
-        ServerName::try_from("localhost").unwrap(),
-    )?;
-    if probe {
-        use edgebridge_core::wire::Frame;
-        peer.send(&Frame::Ping { sequence: 1 })?;
-        if peer.receive()? != Some(Frame::Pong { sequence: 1 }) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "unexpected probe response",
-            ));
-        }
-        println!("Paired Windows endpoint reachable.");
-        return Ok(());
-    }
-    let screen = macos::screen()?;
-    let (capture, commands) = relay::Capture::new(screen, edge);
-    let mut route = None;
-    let mut socket = None;
-    let capture = if let Some((path, source, target)) = drag {
-        socket = Some(Socket::bind(path)?);
-        let state = Arc::new(Mutex::new(Route::new(source, target, edge, screen)));
-        route = Some(Arc::clone(&state));
-        capture.attach_drag(state, macos::uptime_ms)
-    } else {
-        capture
-    };
-    let capture = Arc::new(capture);
-    let drag_worker = socket.zip(route.clone()).map(|(socket, state)| {
-        let capture = Arc::clone(&capture);
-        thread::spawn(move || socket.serve(&capture, &state, macos::uptime_ms))
-    });
-    let worker_capture = Arc::clone(&capture);
-    let run_loop = CFRunLoop::get_current();
-    let worker = thread::spawn(move || {
-        let mut clipboard = clipboard::Native(arboard::Clipboard::new().ok());
-        let result = relay::host(
-            peer,
-            &worker_capture,
-            commands,
-            screen,
-            edge,
-            macos::place_cursor,
-            &mut clipboard,
-        );
-        run_loop.stop();
-        result
-    });
-
-    let tap = macos::run_capture(|sample| match sample {
-        Captured::Input {
-            event:
-                Input::Button {
-                    button: Button::Left,
-                    down: false,
-                },
-            x,
-            source_pid,
-            tag,
-            ..
-        } if tag as u32 == SOURCE_RELEASE_MARKER => {
-            if route.as_ref().is_some_and(|route| {
-                route.lock().is_ok_and(|mut state| {
-                    state.allow_source_release(
-                        (tag >> 32) as u32,
-                        source_pid,
-                        x,
-                        macos::uptime_ms(),
-                    )
-                })
-            }) {
-                Disposition::Deliver
-            } else {
-                Disposition::Suppress
-            }
-        }
-        Captured::Input {
-            event,
-            x,
-            y,
-            source_pid,
-            ..
-        } if (route.is_none() || source_pid == 0) && capture.on_input(event, (x, y)) => {
-            Disposition::Suppress
-        }
-        Captured::Disabled => {
-            capture.stop();
-            Disposition::Deliver
-        }
-        _ => Disposition::Deliver,
-    });
-    capture.stop();
-    let result = worker
-        .join()
-        .map_err(|_| io::Error::other("input worker exited"))?;
-    let drag_result = if let Some(worker) = drag_worker {
-        worker
-            .join()
-            .map_err(|_| io::Error::other("drag worker exited"))?
-    } else {
-        Ok(())
-    };
-    tap.and(result).and(drag_result)
-}
-
 #[cfg(windows)]
 fn run(
     address: std::net::SocketAddrV4,
-    edge: edgebridge_core::input::Edge,
+    edge: Option<edgebridge_core::input::Edge>,
     identity: edgebridge_core::paired::Identity,
     expected: rustls::pki_types::CertificateDer<'static>,
     probe: bool,
@@ -232,10 +109,11 @@ fn run(
     use edgebridge_core::desktop::windows::{self, Desktop};
     use edgebridge_core::{paired, relay};
 
-    let (socket, _) = TcpListener::bind(address)?.accept()?;
-    let mut peer = paired::accept(socket, identity, expected)?;
+    let listener = TcpListener::bind(address)?;
     if probe {
         use edgebridge_core::wire::Frame;
+        let (socket, _) = listener.accept()?;
+        let mut peer = paired::accept(socket, identity, expected)?;
         if peer.receive()? != Some(Frame::Ping { sequence: 1 }) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -248,7 +126,22 @@ fn run(
     }
     let screen = windows::screen()?;
     let mut clipboard = clipboard::Native(arboard::Clipboard::new().ok());
-    relay::target(peer, &mut Desktop, screen, edge, &mut clipboard)
+    for socket in listener.incoming() {
+        let peer = paired::accept(
+            socket?,
+            edgebridge_core::paired::Identity {
+                certificate: identity.certificate.clone(),
+                private_key: identity.private_key.clone_key(),
+            },
+            expected.clone(),
+        );
+        if let Err(error) =
+            peer.and_then(|peer| relay::target(peer, &mut Desktop, screen, edge, &mut clipboard))
+        {
+            eprintln!("Input session ended: {error}");
+        }
+    }
+    Ok(())
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]

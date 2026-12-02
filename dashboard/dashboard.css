@@ -38,6 +38,7 @@ h3 { font-size: clamp(15px, 4vw, 20px); margin-bottom: 3px; }
 p { margin: 8px 0 14px; color: var(--muted); line-height: 1.55; font-size: 14px; }
 .layout-header, .layout-controls { justify-content: space-between; }
 .layout-badges { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; }
+#features[hidden] { display: none; }
 .devices {
   display: grid; grid-template-areas: "mac bridge win"; grid-template-columns: minmax(0, 1fr) clamp(33px, 14%, 100px) minmax(0, 1fr);
   gap: clamp(3px, 2vw, 12px); margin: 18px 0;

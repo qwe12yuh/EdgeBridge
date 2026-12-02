@@ -2,13 +2,30 @@
 // Source-only, explicitly enabled lab. Does not replace the ordinary desktop receiver.
 import AppKit
 import ApplicationServices
+import CoreGraphics
 
 let arguments = Array(CommandLine.arguments.dropFirst())
+#if EDGE_BRIDGE_COMBINED
+let ipcDirectory = arguments.count == 11 && arguments[9] == "--native-ipc" && arguments[10].hasPrefix("/")
+    ? arguments[10] : nil
+#else
 let ipcDirectory = Bundle.main.object(forInfoDictionaryKey: "EdgeBridgeIPC") as? String
+#endif
 let runtimeIPC = ipcDirectory ?? ""
-if arguments == ["--request-accessibility"] {
+#if EDGE_BRIDGE_COMBINED
+if arguments == ["--check-input"] || arguments == ["--request-input"] {
+    let prompt = arguments == ["--request-input"]
     let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
-    print(AXIsProcessTrustedWithOptions([key: true] as CFDictionary) ? "Accessibility: authorized" : "Accessibility: pending")
+    let accessibility = AXIsProcessTrustedWithOptions([key: prompt] as CFDictionary)
+    let monitoring = prompt ? CGRequestListenEventAccess() : CGPreflightListenEventAccess()
+    print("accessibility=\(accessibility) input-monitoring=\(monitoring)")
+    exit(0)
+}
+#endif
+if arguments == ["--request-accessibility"] || arguments == ["--check-accessibility"] {
+    let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+    let prompt = arguments == ["--request-accessibility"]
+    print(AXIsProcessTrustedWithOptions([key: prompt] as CFDictionary) ? "Accessibility: authorized" : "Accessibility: pending")
     exit(0)
 }
 let marker: UInt64 = 0x45424745
@@ -123,9 +140,21 @@ if arguments == ["--self-test"] {
     print("PASS: gesture validation, heartbeat, one-use local start permit and destination window placement; no UI/input")
     exit(0)
 }
+#if EDGE_BRIDGE_COMBINED
+guard ipcDirectory != nil, arguments[5] == "--drag-route", let port = Int(arguments[0]),
+      let rustJSON = try? JSONSerialization.data(withJSONObject: [
+          "port": port, "edge": arguments[1], "certificate": arguments[2], "key": arguments[3], "peer": arguments[4],
+          "socket": arguments[6], "mac": arguments[7], "windows": arguments[8]
+      ]), let rustConfiguration = String(data: rustJSON, encoding: .utf8) else {
+    fputs("Open the EdgeBridge Rust control panel to start the application.\n", stderr); exit(1)
+}
+let combinedInput = true
+#else
 guard arguments.isEmpty, ipcDirectory != nil else {
     fputs("GestureLab requires a private EdgeBridgeIPC bundle configuration, or --self-test\n", stderr); exit(1)
 }
+let combinedInput = false
+#endif
 
 final class ReverseView: NSView, NSDraggingSource {
     weak var owner: ReverseIncoming?
@@ -414,6 +443,8 @@ final class Delegate: NSObject, NSApplicationDelegate {
     var candidateSeq: Double = 0
     var wasArmed = false
     var sourceEdge = "right"
+    let launchedWallMs = Date().timeIntervalSince1970 * 1000
+    var announced = false
     func sourceRect(_ frame: NSRect, _ edge: String) -> NSRect {
         NSRect(x: edge == "right" ? frame.maxX - 12 : frame.minX,
                y: frame.minY, width: 12, height: frame.height)
@@ -432,16 +463,30 @@ final class Delegate: NSObject, NSApplicationDelegate {
         if let attrs = try? FileManager.default.attributesOfItem(atPath: runtimeIPC + "/commands.jsonl") {
             consumed = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
         }
-        emit(["event": "source-ready", "accessibility": AXIsProcessTrusted(), "pid": ProcessInfo.processInfo.processIdentifier,
-              "mode": "gesture-lab-only", "frame": NSStringFromRect(rect)])
+        if !combinedInput { announceReady() }
         let timer = Timer(timeInterval: 0.02, repeats: true) { [weak self] _ in self?.tick() }
         self.timer = timer
         RunLoop.main.add(timer, forMode: .common) // includes drag tracking, not only default mode
     }
+    func announceReady() {
+        guard !announced else { return }
+        announced = true
+        emit(["event": "source-ready", "accessibility": AXIsProcessTrusted(), "pid": ProcessInfo.processInfo.processIdentifier,
+              "mode": combinedInput ? "rust-app" : "gesture-lab-only", "frame": NSStringFromRect(panel.frame)])
+    }
     func tick() {
         let now = Date().timeIntervalSince1970 * 1000
         let uptime = ProcessInfo.processInfo.systemUptime
-        heartbeat.observe(try? String(contentsOfFile: runtimeIPC + "/heartbeat", encoding: .utf8), wallMs: now, uptime: uptime)
+        let text = try? String(contentsOfFile: runtimeIPC + "/heartbeat", encoding: .utf8)
+        if combinedInput && !announced {
+            if let text, let observed = Double(text), observed >= launchedWallMs, now - observed < 2000 {
+                announceReady()
+            } else {
+                if uptime > heartbeat.lastGood + 15 { NSApp.terminate(nil) }
+                return
+            }
+        }
+        heartbeat.observe(text, wallMs: now, uptime: uptime)
         if !heartbeat.alive(uptime) {
             panel.ignoresMouseEvents = true
             if let receiver = reverseIncoming, receiver.activating, !receiver.started { receiver.cancel() }
@@ -541,4 +586,14 @@ final class Delegate: NSObject, NSApplicationDelegate {
 }
 let app = NSApplication.shared
 let delegate = Delegate()
-app.delegate = delegate; app.setActivationPolicy(.accessory); app.run()
+app.delegate = delegate; app.setActivationPolicy(.accessory)
+#if EDGE_BRIDGE_COMBINED
+DispatchQueue.global(qos: .userInitiated).async {
+    let code = rustConfiguration.withCString { edgebridge_run_macos_input($0) }
+    DispatchQueue.main.async {
+        if code != 0 { fputs("Rust input worker exited with code \(code)\n", stderr) }
+        NSApp.terminate(nil)
+    }
+}
+#endif
+app.run()
