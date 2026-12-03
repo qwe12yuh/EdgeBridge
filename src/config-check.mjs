@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 import fs from 'node:fs/promises';
+import { constants } from 'node:fs';
 import path from 'node:path';
 import { createPrivateKey, X509Certificate } from 'node:crypto';
 import { DRAG_BYTES } from './gesture-files.mjs';
@@ -9,6 +10,19 @@ const validToken = token => typeof token === 'string' && token.length >= 32 && !
 export const resolveFrom = (baseDir, targetPath) => path.isAbsolute(targetPath) || path.win32.isAbsolute(targetPath)
   ? targetPath
   : path.resolve(baseDir, targetPath);
+
+async function rustStagingPath(baseDir, configured) {
+  if (configured === undefined) return undefined;
+  if (typeof configured !== 'string' || !configured.trim()) throw Error('rustStagingBinary must be a local executable path');
+  const binary = resolveFrom(baseDir, configured);
+  try {
+    if (!path.isAbsolute(binary) || !(await fs.stat(binary)).isFile()) throw Error('Not a file');
+    await fs.access(binary, constants.X_OK);
+  } catch {
+    throw Error('rustStagingBinary is not an executable file on this host');
+  }
+  return binary;
+}
 
 export async function readConfigJson(filePath, label = 'Configuration') {
   const resolved = path.resolve(filePath);
@@ -24,12 +38,14 @@ export async function readConfigJson(filePath, label = 'Configuration') {
 
 export async function loadReceiverConfig(filePath) {
   const { baseDir, config } = await readConfigJson(filePath, 'Receiver configuration');
+  const rustStagingBinary = await rustStagingPath(baseDir, config.rustStagingBinary);
   return {
     ...config,
     ...(config.inbox ? { inbox: resolveFrom(baseDir, config.inbox) } : {}),
     ...(config.certificate ? { certificate: resolveFrom(baseDir, config.certificate) } : {}),
     ...(config.key ? { key: resolveFrom(baseDir, config.key) } : {}),
     ...(config.nativeHelper ? { nativeHelper: resolveFrom(baseDir, config.nativeHelper) } : {}),
+    ...(rustStagingBinary ? { rustStagingBinary } : {}),
   };
 }
 
@@ -75,6 +91,9 @@ export async function checkConfig(configPath, visited = new Set()) {
   visited.add(resolved);
 
   if (config.role === 'source') {
+    if (config.routeBackend !== undefined && !['deskflow', 'rust'].includes(config.routeBackend)) {
+      throw Error('Source routeBackend must be deskflow or rust');
+    }
     for (const key of ['macName', 'target', 'nativeIPC', 'routeSocket', 'peerPort', 'peerCertificate', 'peerToken']) {
       if (!config[key]) throw Error(`Source configuration missing required field: ${key}`);
     }
@@ -133,7 +152,9 @@ export async function checkConfig(configPath, visited = new Set()) {
       throw Error(`Gesture receiver maxBytes must be between 1 and ${DRAG_BYTES}`);
     }
     const pair = await checkCertAndKeyPair(resolveFrom(baseDir, config.certificate), resolveFrom(baseDir, config.key), 'Receiver');
+    const rustStagingBinary = await rustStagingPath(baseDir, config.rustStagingBinary);
     return { kind: 'transport-receiver', bind: config.bind || '127.0.0.1', port: config.port, fingerprint256: pair.fingerprint256,
+      ...(rustStagingBinary ? { staging: 'rust' } : {}),
       ...(pair.warnings.length ? { warnings: pair.warnings } : {}) };
   }
 

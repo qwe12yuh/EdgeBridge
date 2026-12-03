@@ -35,8 +35,8 @@ test('control connection pins TLS, authenticates once and transports both direct
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(async () => { for (const c of connections) c.stream.destroy(); await new Promise(resolve => server.close(resolve)); });
   const peer = { host: '127.0.0.1', port: server.address().port, certificate: cert, token };
-  const bad = await connectControl({ ...peer, token: 'wrong' });
-  await once(bad, 'closed'); assert.equal(connections.length, 0);
+  await assert.rejects(connectControl({ ...peer, token: 'wrong' }), /did not accept/u);
+  assert.equal(connections.length, 0);
   const client = await connectControl(peer); t.after(() => client.stream.destroy());
   const reply = new Promise(resolve => client.on('message', message => { if (message.event === 'ack') resolve(message); }));
   await client.send({ command: 'prepare', seq: 9 });

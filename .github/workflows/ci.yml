@@ -1,6 +1,26 @@
 name: checks
 on: [push, pull_request]
 jobs:
+  rust:
+    strategy:
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.95.0 --profile minimal --component clippy --component rustfmt
+      - run: cargo +1.95.0 fmt --check
+      - run: cargo +1.95.0 test --locked
+      - run: cargo +1.95.0 clippy --locked --all-targets -- -D warnings
+      - if: runner.os == 'macOS'
+        env:
+          RUSTUP_TOOLCHAIN: 1.95.0
+        run: |
+          EDGE_BRIDGE_BUILD_ROOT="$RUNNER_TEMP/edgebridge-rust" sh ../scripts/build-rust-macos-app.sh
+          "$RUNNER_TEMP/edgebridge-rust/EdgeBridgeRust.app/Contents/MacOS/edgebridge-input" --self-test
   transport:
     runs-on: ubuntu-latest
     steps:
