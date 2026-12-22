@@ -60,28 +60,48 @@ if (config.role === 'destination') {
     else { void link?.send({ event: 'ended', id: session.id, generation: session.generation, copied: false, accepted: false, error: 'Upload cancelled before native preparation' }).catch(() => {}); session = undefined; }
     if (outgoing) { outgoing.transfer?.abort(); void sendNative({ command: 'source-reset', id: outgoing.id, generation: outgoing.generation, sourceSeq: ++sourceSequence }).catch(() => {}); }
   };
-  child = spawn(config.nativeHelper, ['--stdio'], { stdio: ['pipe', 'pipe', 'inherit'] }); resources.push(child);
-  child.stdin.on('error', error => { log({ event: 'native-error', error: error.message }); stop(); });
-  child.on('error', error => { log({ event: 'native-error', error: error.message }); stop(); });
-  child.on('exit', () => { if (!stopping) stop(); });
-  const lines = readline.createInterface({ input: child.stdout });
-  lines.on('line', line => {
-    let event; try { event = JSON.parse(line); } catch { return; }
-    log(event);
-    if (typeof event.event === 'string' && event.event.startsWith('source-')) {
-      if (event.event === 'source-prepare') { outgoing = { id: event.id, generation: event.observedGeneration, paths: [...event.paths] }; sourceSequence = 0; }
-      void link?.send(event).catch(() => cancel());
-      return;
-    }
-    if (!session || event.id !== session.id || event.generation !== session.generation) return;
-    void link?.send(event).catch(() => cancel());
-    if (event.event === 'ended') {
-      if (event.copied === false && event.accepted === false && session.stagedPaths && uploadConfig?.inbox) {
-        void cleanupStagedBatch(uploadConfig.inbox, session.stagedPaths, { onError: logCleanupError });
+  // The helper remembers router sequence numbers and generations for its entire
+  // lifetime. Keep that replay guard within a single authenticated connection.
+  const startNative = (candidate, cancelCurrent) => {
+    const helper = spawn(config.nativeHelper, ['--stdio'], { stdio: ['pipe', 'pipe', 'inherit'], windowsHide: true });
+    child = helper;
+    const failed = error => {
+      if (child !== helper || stopping) return;
+      log({ event: 'native-error', error: error.message }); stop();
+    };
+    helper.stdin.on('error', failed);
+    helper.on('error', failed);
+    helper.on('exit', () => { if (child === helper && !stopping) stop(); });
+    const lines = readline.createInterface({ input: helper.stdout });
+    lines.on('line', line => {
+      if (child !== helper || link !== candidate) return;
+      let event; try { event = JSON.parse(line); } catch { return; }
+      log(event);
+      if (typeof event.event === 'string' && event.event.startsWith('source-')) {
+        if (event.event === 'source-prepare') { outgoing = { id: event.id, generation: event.observedGeneration, paths: [...event.paths] }; sourceSequence = 0; }
+      } else if (!session || event.id !== session.id || event.generation !== session.generation) return;
+      void candidate.send(event).catch(cancelCurrent);
+      if (event.event === 'ended') {
+        if (event.copied === false && event.accepted === false && session.stagedPaths && uploadConfig?.inbox) {
+          void cleanupStagedBatch(uploadConfig.inbox, session.stagedPaths, { onError: logCleanupError });
+        }
+        session = undefined;
       }
-      session = undefined;
-    }
-  });
+    });
+  };
+  const disconnect = () => {
+    if (!link) return;
+    cancel();
+    const previous = child;
+    child = link = session = outgoing = undefined;
+    sequence = sourceSequence = 0;
+    // EOF requests a clean native exit. A late event or exit from this helper
+    // must never be delivered to the next router.
+    previous.stdin.end();
+    const timeout = setTimeout(() => previous.kill(), 1800);
+    timeout.unref();
+    previous.once('exit', () => clearTimeout(timeout));
+  };
   const uploads = realFiles ? await gestureInbox(uploadConfig, {
     activePaths: () => session?.stagedPaths ? [session.stagedPaths] : [],
     onCleanupError: logCleanupError,
@@ -101,16 +121,22 @@ if (config.role === 'destination') {
   }
   const server = createControlServer({ cert, key, token: config.token,
     onConnection: candidate => {
-      if (link && !link.stream.destroyed) { candidate.stream.destroy(); return; }
+      if (link || stopping) { candidate.stream.destroy(); return; }
+      const cancelCurrent = () => { if (link === candidate) cancel(); };
+      startNative(candidate, cancelCurrent);
       link = candidate;
+      const heartbeat = setInterval(() => {
+        void candidate.send({ event: 'heartbeat' }).catch(cancelCurrent);
+        if (session && session.nativePrepared !== false && !candidate.stream.destroyed) void sendNative({ command: 'heartbeat', ...session, seq: ++sequence }).catch(cancelCurrent);
+      }, 500);
       candidate.on('message', message => {
-        if (message.command === 'heartbeat') return;
+        if (link !== candidate || message.command === 'heartbeat') return;
         if (['candidate', 'candidate-ended'].includes(message.command)) {
-          void sendNative({ ...message, routeSeq: message.seq }).catch(() => cancel()); return;
+          void sendNative({ ...message, routeSeq: message.seq }).catch(cancelCurrent); return;
         }
         if (['source-commit', 'source-reset'].includes(message.command)) {
           if (outgoing && outgoing.id === message.id && (!message.generation || outgoing.generation === message.generation)) {
-            void sendNative({ command: message.command, ...outgoing, sourceSeq: ++sourceSequence, commitToken: message.commitToken }).catch(() => cancel());
+            void sendNative({ command: message.command, ...outgoing, sourceSeq: ++sourceSequence, commitToken: message.commitToken }).catch(cancelCurrent);
             if (message.command === 'source-reset') { outgoing.transfer?.abort(); outgoing = undefined; }
           }
           return;
@@ -127,7 +153,7 @@ if (config.role === 'destination') {
         if (message.command === 'upload-prepare') {
           if (!realFiles || session || outgoing) { void candidate.send({ event: 'transfer-error', id: message.id, generation: message.generation, error: 'Destination busy' }).catch(() => {}); return; }
           session = { id: message.id, generation: message.generation, nativePrepared: false }; sequence = 0;
-          void candidate.send({ event: 'upload-ready', id: session.id, generation: session.generation }).catch(() => cancel()); return;
+          void candidate.send({ event: 'upload-ready', id: session.id, generation: session.generation }).catch(cancelCurrent); return;
         }
         if (message.command === 'prepare') {
           if (realFiles) return;
@@ -136,24 +162,23 @@ if (config.role === 'destination') {
             void candidate.send({ event: 'ended', id: message.id, generation: message.generation, copied: false, accepted: false, error: 'Fixture mismatch or destination busy' }).catch(() => {}); return;
           }
           session = { id: message.id, generation: message.generation }; sequence = 0;
-          void sendNative({ command: 'prepare', ...session, seq: ++sequence, paths: [config.fixture], leaseMs: 2000 }).catch(error => { log({ event: 'native-error', error: error.message }); cancel(); });
+          void sendNative({ command: 'prepare', ...session, seq: ++sequence, paths: [config.fixture], leaseMs: 2000 }).catch(error => { log({ event: 'native-error', error: error.message }); cancelCurrent(); });
         } else if (session && message.id === session.id && message.generation === session.generation && ['activate', 'release', 'cancel'].includes(message.command)) {
           if (!session.nativePrepared && realFiles) { if (message.command === 'cancel') cancel(); return; }
-          void sendNative({ command: message.command, id: session.id, generation: session.generation, seq: ++sequence }).catch(() => cancel());
+          void sendNative({ command: message.command, id: session.id, generation: session.generation, seq: ++sequence }).catch(cancelCurrent);
         }
       });
-      candidate.on('closed', () => { if (link === candidate) { cancel(); link = undefined; } });
+      candidate.on('closed', () => {
+        clearInterval(heartbeat);
+        if (link === candidate) disconnect();
+      });
       candidate.on('failure', error => log({ event: 'control-error', error: error.message }));
     } });
   resources.push(server);
-  timers.push(setInterval(() => {
-    void link?.send({ event: 'heartbeat' }).catch(() => cancel());
-    if (session && session.nativePrepared !== false && link && !link.stream.destroyed) void sendNative({ command: 'heartbeat', ...session, seq: ++sequence }).catch(() => cancel());
-  }, 500));
   stop = () => {
-    if (stopping) return; stopping = true; cancel();
-    for (const timer of timers) clearInterval(timer);
-    void sendNative({ command: 'shutdown' }).catch(() => {}).finally(() => { child.kill(); link?.stream.destroy(); server.close(); uploads?.closeAllConnections(); uploads?.close(); });
+    if (stopping) return; stopping = true;
+    link?.stream.destroy(); disconnect();
+    server.close(); uploads?.closeAllConnections(); uploads?.close();
   };
   server.on('error', error => { log({ event: 'control-error', error: error.message }); stop(); });
   server.listen(config.port, config.bind || '127.0.0.1', () => log({ event: 'destination-ready', port: server.address().port, mode: realFiles ? 'verified-file-transfer' : 'pre-positioned-fixture' }));
